@@ -180,5 +180,22 @@ check("A5: a repeated shell command compiles into a local tool and is findable",
   }
 });
 
+check("A6: the flush on exit does not bring a deleted workspace back", () => {
+  // Test suites remove their temporary workspaces before the process exits. The flush that
+  // runs on exit used to create `<root>/.graphflow/ast-cache` again for every one of them.
+  const root = makeRepo();
+  let removed = false;
+  try {
+    const idx = getWorkspaceAstIndex(root);
+    idx.getFileAnalysis("src/model.ts");
+    rmSync(root, { recursive: true, force: true });
+    removed = true;
+    assert.equal(flushWorkspaceAstCaches(), 0, "nothing is written for a workspace that is gone");
+    assert.equal(existsSync(root), false, "the workspace directory must not be created again");
+  } finally {
+    if (!removed) rmSync(root, { recursive: true, force: true });
+  }
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

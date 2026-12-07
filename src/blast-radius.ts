@@ -43,8 +43,10 @@ import {
   resolveRelativeImportPath,
   sourceLanguageFamily,
   splitQualifiedSymbolName,
+  stripLineCommentsAndStrings,
   type AstCallSite,
   type AstImport,
+  type AstSymbol,
   type FileAstAnalysis,
   type ReceiverTypeIndex,
   type SourceLanguageFamily,
@@ -57,9 +59,18 @@ import {
   SEMANTIC_CONFIDENCE_MIN,
   type SemanticResolvedCall,
 } from "./semantic-index.js";
-import { identifierBoundaryRe } from "./identifier-regex.js";
+import { identifierBoundary, identifierBoundaryRe } from "./identifier-regex.js";
 
 export { createWorkspaceTypeHierarchy, inImplicitPackageScope, type WorkspaceTypeHierarchy };
+
+/**
+ * How a counted call site was tied to its target, strongest evidence first (ADR-004):
+ *   proven    the semantic index resolved the call target with confidence;
+ *   typed     the receiver's static type (inheritance aware) names the method's class;
+ *   heuristic a name match backed by an import, a package scope or the same file.
+ * `totalCallSites` counts all three; `blastRadius.countTier: "proven"` counts only the first.
+ */
+export type CallResolution = "proven" | "typed" | "heuristic";
 
 export interface CallSiteSnippet {
   file: string;
@@ -67,6 +78,7 @@ export interface CallSiteSnippet {
   caller?: string;
   argsCount: number;
   snippet: string; // 3-line numbered snippet around the call
+  resolution: CallResolution;
 }
 
 export interface ImporterSite {
@@ -81,11 +93,119 @@ export interface SymbolBlastRadius {
   totalCallSites: number;
   callSites: CallSiteSnippet[];
   importers: ImporterSite[];
+  /** Call sites per evidence tier; the three add up to `totalCallSites`. */
+  provenCallSites: number;
+  typedCallSites: number;
+  heuristicCallSites: number;
 }
 
 function stemOf(relPath: string): string {
   return basename(relPath).replace(/\.[^.]+$/, "").toLowerCase();
 }
+
+/**
+ * Whether `name` may be bound nearer than any module-level declaration at `line`: a
+ * parameter of the enclosing declaration, or a local function, closure, variable or loop
+ * variable of that name declared in the scope before the call.
+ *
+ * The semantic index resolves direct calls by file, import and package scope and does not
+ * see local bindings, so its verdict is proof only when nothing local can answer the call.
+ * Over-detecting costs a call site its proven status (it stays counted, as heuristic);
+ * under-detecting would claim a proof that is not there.
+ *
+ * `source` holds what this reads in the call's file; see `localBindingSource`.
+ */
+function isLocallyBound(source: LocalBindingSource, line: number): boolean {
+  const { lines, symbols, boundary } = source;
+  // The innermost declaration containing the call is the scope; module level starts at line 1.
+  const scope = symbols
+    .filter((symbol) => symbol.line <= line && symbol.endLine >= line)
+    .sort((a, b) => a.endLine - a.line - (b.endLine - b.line))[0];
+  const scopeStart = scope?.line ?? 1;
+
+  // 1. A parameter of the enclosing declaration: the balanced parameter list that follows
+  //    its name (for Python `bodyStartLine` is already the first body line).
+  if (scope) {
+    const headerFrom = scope.line - 1;
+    const header = lines
+      .slice(headerFrom, scope.bodyStartLine ?? scope.line)
+      .map((_, offset) => source.code(headerFrom + offset))
+      .join(" ");
+    const nameAt = header.search(identifierBoundaryRe(scope.name));
+    const open = header.indexOf("(", nameAt < 0 ? 0 : nameAt);
+    let depth = 0;
+    let parameters = "";
+    for (let index = open; open >= 0 && index >= 0 && index < header.length; index += 1) {
+      const ch = header[index]!;
+      if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) {
+          parameters = header.slice(open, index + 1);
+          break;
+        }
+      }
+    }
+    if (parameters && new RegExp(boundary, "u").test(parameters)) return true;
+  }
+
+  // 2. A local binding declared in the scope before the call: a declaration keyword, a
+  //    short declaration (`:=`), an assignment, or a loop/`as` binding.
+  const last = Math.min(line - 1, lines.length);
+  for (let index = scopeStart - 1; index < last; index += 1) {
+    if (source.declaredIn(index)) return true;
+  }
+
+  // 3. An inline callback whose parameter carries the name (`items.map((name) => name(x))`):
+  //    it has no declaration of its own in the symbol table, and its parameter sits on the
+  //    call's own line or just above it.
+  const windowFrom = Math.max(scopeStart - 1, line - 4);
+  const window = lines
+    .slice(windowFrom, line)
+    .map((_, offset) => source.code(windowFrom + offset))
+    .join(" ");
+  return new RegExp(`\\([^()]*${boundary}[^()]*\\)\\s*=>`, "u").test(window);
+}
+
+/**
+ * What `isLocallyBound` reads in one file: its lines, each line with comments and strings
+ * stripped on first use, and whether a line declares `name`, tested once. A blast-radius
+ * query asks about every call of the name in the file; doing this per call site made it
+ * cost call sites x file lines.
+ */
+function localBindingSource(
+  content: string,
+  symbols: readonly AstSymbol[],
+  name: string,
+  family: SourceLanguageFamily
+) {
+  const lines = content.split(/\r?\n/);
+  const comment = family === "python" ? "#" : "//";
+  const boundary = identifierBoundary(name);
+  const stripped: string[] = [];
+  const hits: boolean[] = [];
+  const declared = new RegExp(
+    `\\b(?:const|let|var|function|class|def|fn|struct|for|as|mut)\\s+(?:mut\\s+)?${boundary}|${boundary}\\s*(?::=|=(?!=))`,
+    "u"
+  );
+  const code = (lineIndex: number): string => {
+    const text = stripped[lineIndex] ?? stripLineCommentsAndStrings(lines[lineIndex] ?? "", comment);
+    stripped[lineIndex] = text;
+    return text;
+  };
+  return {
+    lines,
+    symbols,
+    boundary,
+    code,
+    declaredIn: (lineIndex: number): boolean => {
+      const hit = hits[lineIndex] ?? declared.test(code(lineIndex));
+      hits[lineIndex] = hit;
+      return hit;
+    },
+  };
+}
+type LocalBindingSource = ReturnType<typeof localBindingSource>;
 
 /**
  * A namespace/wildcard import can still expose a symbol through a module member
@@ -284,6 +404,9 @@ export function computeBlastRadius(
   const callSites: CallSiteSnippet[] = [];
   const importers: ImporterSite[] = [];
   let totalCallSites = 0;
+  let provenCallSites = 0;
+  let typedCallSites = 0;
+  let heuristicCallSites = 0;
 
   // A scoped query (`A.cancel`) or an explicit parent-class argument selects one of
   // several same-named method declarations in the target file.
@@ -303,7 +426,7 @@ export function computeBlastRadius(
       : targetAst?.symbols.find((s) => s.name === effectiveSymbolName);
   // An explicit `Class.method` query that does not exist in the target file has no callers.
   if (parentClassHint !== undefined && !targetSymbol) {
-    return { targetFile, symbolName, totalCallSites: 0, callSites: [], importers: [] };
+    return { targetFile, symbolName, totalCallSites: 0, callSites: [], importers: [], provenCallSites: 0, typedCallSites: 0, heuristicCallSites: 0 };
   }
   // Method-level analysis is keyed off the declaration's `parentClass`.
   const parentClass = targetSymbol?.parentClass ?? parentClassHint;
@@ -326,6 +449,8 @@ export function computeBlastRadius(
 
   // Prefer semantic call-target resolution when it can prove an answer; unresolved calls fall
   // back to the per-file heuristics below (guards/scoping remain unchanged either way).
+  // The local-binding check reads a file once however many of its calls it is asked about.
+  const localSources = new Map<FileAstAnalysis, LocalBindingSource>();
   let semanticIndexRef: ReturnType<typeof getSemanticIndex> | null | undefined;
   const getSemantic = (): ReturnType<typeof getSemanticIndex> | undefined => {
     if (semanticIndexRef !== undefined) return semanticIndexRef ?? undefined;
@@ -336,7 +461,11 @@ export function computeBlastRadius(
     }
     return semanticIndexRef ?? undefined;
   };
-  const isResolvedCallToTarget = (relPath: string, call: AstCallSite): boolean | undefined => {
+  const isResolvedCallToTarget = (
+    relPath: string,
+    fileData: { content: string; ast: FileAstAnalysis },
+    call: AstCallSite
+  ): boolean | undefined => {
     const semantic = getSemantic();
     if (!semantic) return undefined;
     let resolved: SemanticResolvedCall;
@@ -350,11 +479,21 @@ export function computeBlastRadius(
     // guards below (e.g. a same-named symbol in another directory must not leak across
     // package/include boundaries).
     if (resolved.confidence < SEMANTIC_CONFIDENCE_MIN) return undefined;
-    return (
+    const matchesTarget =
       resolved.targetFile === targetFile &&
       resolved.targetSymbol === effectiveSymbolName &&
-      (!isMethodTarget || (resolved.parentClass ?? "") === parentClass)
-    );
+      (!isMethodTarget || (resolved.parentClass ?? "") === parentClass);
+    // A mismatch stays authoritative. A match on a direct call is proof only when nothing
+    // local — a parameter, a closure, a variable — can answer the call instead; then the
+    // call is left to the weaker tiers, which can only under-claim.
+    if (!matchesTarget) return false;
+    if (call.member) return true;
+    let source = localSources.get(fileData.ast);
+    if (!source) {
+      source = localBindingSource(fileData.content, fileData.ast.symbols, call.callee, targetFamily);
+      localSources.set(fileData.ast, source);
+    }
+    return isLocallyBound(source, call.line) ? undefined : true;
   };
 
   // Prioritize production files ahead of tests/ and benchmarks/
@@ -476,20 +615,21 @@ export function computeBlastRadius(
     //   known & mismatched -> never a caller of this symbol; known & matching -> caller;
     //   unknown -> declaring file: ignore (fixes A/B same-name false positives),
     //              other file: existing importer heuristic (duck-typed receivers).
-    const acceptsCall = (call: AstCallSite): boolean => {
+    // The result is the evidence tier of the call; `undefined` means "not a caller".
+    const resolutionOf = (call: AstCallSite): CallResolution | undefined => {
       // A proven semantic target is authoritative (match or mismatch); only unresolved calls
-      // fall through to the heuristic rules below.
-      const semanticVerdict = isResolvedCallToTarget(relPath, call);
-      if (semanticVerdict !== undefined) return semanticVerdict;
+      // fall to the two weaker tiers below.
+      const semanticVerdict = isResolvedCallToTarget(relPath, fileData, call);
+      if (semanticVerdict !== undefined) return semanticVerdict ? "proven" : undefined;
       if (!isMethodTarget) {
         if (isSameFile || Boolean(matchingImport) || Boolean(namespaceImport) || samePackageScope) {
-          return true;
+          return "heuristic";
         }
         if (call.member && call.receiver) {
-          if (getModuleAliasReceivers().has(call.receiver)) return true;
-          if (getPythonProxyReceivers().has(call.receiver)) return true;
+          if (getModuleAliasReceivers().has(call.receiver)) return "heuristic";
+          if (getPythonProxyReceivers().has(call.receiver)) return "heuristic";
         }
-        return false;
+        return undefined;
       }
       if (call.member) {
         let receiverType = resolveReceiverType(call, fileData.ast, getReceiverIndex());
@@ -508,9 +648,10 @@ export function computeBlastRadius(
           // Inheritance-aware: a subclass receiver may dispatch to an inherited base method
           // only when no intermediate class overrides it; `super`/`base` resolve to the parent.
           const hierarchy = getHierarchy();
-          return hierarchy
+          const compatible = hierarchy
             ? hierarchy.isCompatibleReceiver(receiverType, parentClass!, effectiveSymbolName)
             : receiverType === parentClass;
+          return compatible ? "typed" : undefined;
         }
         if (
           call.receiver === "this" ||
@@ -520,27 +661,35 @@ export function computeBlastRadius(
           call.receiver === "super" ||
           call.receiver === "base"
         ) {
-          return false;
+          return undefined;
         }
-        if (isSameFile) return false;
-        return (
-          Boolean(classImport) ||
+        if (isSameFile) return undefined;
+        return Boolean(classImport) ||
           Boolean(matchingImport) ||
           Boolean(namespaceImport) ||
           samePackageScope
-        );
+          ? "heuristic"
+          : undefined;
       }
       // Direct (non-member) calls keep the previous behaviour.
-      return isSameFile || Boolean(matchingImport) || Boolean(namespaceImport) || samePackageScope;
+      return isSameFile || Boolean(matchingImport) || Boolean(namespaceImport) || samePackageScope
+        ? "heuristic"
+        : undefined;
     };
 
-    const fileCalls = fileData.ast.calls.filter(
-      (c) => c.callee === effectiveSymbolName && !c.isDeclaration && acceptsCall(c)
-    );
+    const fileCalls: Array<{ call: AstCallSite; resolution: CallResolution }> = [];
+    for (const call of fileData.ast.calls) {
+      if (call.callee !== effectiveSymbolName || call.isDeclaration) continue;
+      const resolution = resolutionOf(call);
+      if (resolution !== undefined) fileCalls.push({ call, resolution });
+    }
     if (fileCalls.length > 0) {
       const lines = fileData.content.split(/\r?\n/);
-      for (const call of fileCalls) {
+      for (const { call, resolution } of fileCalls) {
         totalCallSites += 1;
+        if (resolution === "proven") provenCallSites += 1;
+        else if (resolution === "typed") typedCallSites += 1;
+        else heuristicCallSites += 1;
         if (callSites.length < maxCallSites) {
           const startL = Math.max(1, call.line - 1);
           const endL = Math.min(lines.length, call.line + 1);
@@ -550,6 +699,7 @@ export function computeBlastRadius(
             ...(call.caller ? { caller: call.caller } : {}),
             argsCount: call.argsCount,
             snippet: formatNumberedLines(lines, startL, endL),
+            resolution,
           });
         }
       }
@@ -562,6 +712,9 @@ export function computeBlastRadius(
     totalCallSites,
     callSites,
     importers: importers.slice(0, maxCallSites),
+    provenCallSites,
+    typedCallSites,
+    heuristicCallSites,
   };
 }
 
@@ -575,6 +728,7 @@ export function formatBlastRadiusText(blast: SymbolBlastRadius): string {
     const shown = blast.callSites.length;
     const more = blast.totalCallSites > shown ? ` (showing ${shown}/${blast.totalCallSites})` : "";
     lines.push(`// [Blast Radius: ${blast.totalCallSites} call site(s)${more}]`);
+    lines.push(`// [Evidence] proven ${blast.provenCallSites} / typed ${blast.typedCallSites} / heuristic ${blast.heuristicCallSites}`);
     for (const site of blast.callSites) {
       const inFn = site.caller ? ` in ${site.caller}()` : "";
       lines.push(`// -> ${site.file}:${site.line}${inFn} [args=${site.argsCount}]`);

@@ -3,7 +3,7 @@
  */
 
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import {
   checkAndRecordSessionRead,
   recordTestAndCheckCircuitBreaker,
@@ -35,6 +35,7 @@ import {
 import { getAgentRegistrationStatus } from "./agent-installer.js";
 import { describeBranchScope } from "./branch-scope.js";
 import {
+  describeOmittedEdges,
   generateCrossAgentBrief,
   generateKnowledgeGraphHtml,
   recordCrossAgentActivity,
@@ -62,10 +63,12 @@ import {
   type TaskStep,
 } from "./task-reflector.js";
 import { PACKAGE_VERSION } from "./version.js";
-import { appendToolEvidence, type ToolEvidence } from "./evidence-ledger.js";
+import { appendToolEvidence, type HumanConfirmation, type LedgerEntry, type ToolEvidence, type ToolEvidenceInput } from "./evidence-ledger.js";
 import { continueReadReceipt, createReadReceipt } from "./read-receipt.js";
 import { contentSha256 } from "./edit-transaction.js";
 import { changedContentHash, failureFingerprint } from "./test-evidence.js";
+import { evaluateCommandGate, evaluateEditGate, evaluateMacroGate } from "./policy-gate.js";
+import type { PolicyDecisionKind } from "./policy-engine.js";
 import { escalateReadReferences } from "./lsp-escalation.js";
 
 export interface V3ToolDefinition {
@@ -175,6 +178,22 @@ function plainTextResponse(text: string): V3ToolCallResponse {
   return {
     content: [{ type: "text", text }],
   };
+}
+
+let cachedToolSchemaHash: string | undefined;
+
+/**
+ * SHA-256 of the exact `tools/list` wire definitions (same bytes `getToolDefinitions()`
+ * sends). Tool descriptions sit in the host's cached prefix, so the digest is pinned
+ * by `tests/tool-schema-hash.test.ts` and recorded on every evidence-ledger entry.
+ */
+export function toolSchemaHash(): string {
+  if (cachedToolSchemaHash === undefined) {
+    cachedToolSchemaHash = `sha256:${contentSha256(JSON.stringify(
+      V3_TOOL_DEFINITIONS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))
+    ))}`;
+  }
+  return cachedToolSchemaHash;
 }
 
 function executeV3ToolCallCore(
@@ -336,6 +355,26 @@ function executeV3ToolCallCore(
         ? args.expectedSha256 as string | Record<string, string> : undefined;
       const policy = args.policy === "warn" ? "warn" : "strict";
 
+      // v5 policy gate: evaluated before the edit engine reads anything for writing.
+      // A rejected call changes no file; an ELICIT verdict forces the two-phase flow.
+      const gate = evaluateEditGate(rootDir, {
+        ...(file ? { file } : {}),
+        ...(symbol ? { symbol } : {}),
+        ...(edits ? { edits } : {}),
+        ...(mode ? { mode } : {}),
+        ...(proposalId ? { proposalId } : {}),
+        ...(typeof args.policyAck === "string" ? { policyAck: args.policyAck } : {}),
+        sessionId,
+        ...(args.overrideFailureStop === true ? { overrideFailureStop: true } : {}),
+        ...(typeof args.overrideReason === "string" ? { overrideReason: args.overrideReason } : {}),
+      });
+      if (gate.kind === "block") {
+        return { content: [{ type: "text", text: gate.message }],
+          structuredContent: { tool: "gf_edit", ok: false, status: "REJECTED", touchedFiles: [], blocking: [],
+            policyDecision: gate.decision } };
+      }
+      const gateMode = gate.kind === "elicit" && mode !== "commit" ? "prepare" : mode;
+
       const editRes = executeSurgicalEdit({
         rootDir,
         file,
@@ -346,10 +385,11 @@ function executeV3ToolCallCore(
         ...(newCode !== undefined ? { newCode } : {}),
         ...(renameTo ? { renameTo } : {}),
         ...(edits ? { edits } : {}),
-        ...(mode ? { mode } : {}),
+        ...(gateMode ? { mode: gateMode } : {}),
         ...(proposalId ? { proposalId } : {}),
         ...(expectedSha256 ? { expectedSha256 } : {}),
         policy,
+        ...(gate.kind === "elicit" ? { policyDecision: gate.decision } : {}),
         habitHook: (touchedFiles) => evaluatePostEditHabits(rootDir, touchedFiles, true),
       });
 
@@ -383,13 +423,14 @@ function executeV3ToolCallCore(
       const proposedTests = editRes.status === "PREPARED" ? resolveAffectedTests(rootDir, proposedFiles).affectedTests : [];
       const risk = editRes.mode === "rename" || editRes.diagnostics.some((d) => d.severity === "error") ? "high"
         : proposedFiles.length > 1 || editRes.diagnostics.length > 0 ? "medium" : "low";
-      return { content: [{ type: "text", text: editRes.text + (editRes.diff ? `\n${editRes.diff}` : "") + codemodNote }],
+      return { content: [{ type: "text", text: editRes.text + (editRes.diff ? `\n${editRes.diff}` : "") + codemodNote + gate.note }],
         structuredContent: { tool: "gf_edit", ok: editRes.ok, status: editRes.status ?? (editRes.ok ? "COMMITTED" : "REJECTED"),
           touchedFiles: editRes.touchedFiles, ...(editRes.proposalId ? { proposalId: editRes.proposalId } : {}),
           ...(editRes.baseHashes ? { baseHashes: editRes.baseHashes } : {}),
           ...(editRes.diff ? { diff: editRes.diff } : {}),
           risk, blocking: editRes.diagnostics.filter((d) => d.severity === "error"), proposedTests,
-          ...(editRes.recoveryId ? { recoveryId: editRes.recoveryId } : {}) } };
+          ...(editRes.recoveryId ? { recoveryId: editRes.recoveryId } : {}),
+          ...(gate.kind !== "allow" ? { policyDecision: gate.decision } : {}) } };
     }
 
     case "gf_exec": {
@@ -508,6 +549,18 @@ function executeV3ToolCallCore(
         );
       }
 
+      // v5 policy gate: denied command patterns and the circuit breaker, checked only
+      // for commands that will really execute.
+      const commandGate = evaluateCommandGate(rootDir, {
+        command: cmd,
+        sessionId,
+        ...(args.overrideFailureStop === true ? { overrideFailureStop: true } : {}),
+        ...(typeof args.overrideReason === "string" ? { overrideReason: args.overrideReason } : {}),
+      });
+      if (commandGate.kind === "block") {
+        return { content: [{ type: "text", text: commandGate.message }],
+          structuredContent: { tool: "gf_exec", ok: false, status: "REJECTED", policyDecision: commandGate.decision } };
+      }
       const currentChanges = changedFiles ?? resolveAffectedTests(rootDir).changedFiles;
       const patchHash = changedContentHash(rootDir, currentChanges);
       if (args.overrideFailureStop === true && (typeof args.overrideReason !== "string" || !args.overrideReason.trim()))
@@ -567,7 +620,7 @@ function executeV3ToolCallCore(
         : "";
 
       return {
-        content: [{ type: "text", text: execRes.text + cbNote + promoNote + localToolNote }],
+        content: [{ type: "text", text: execRes.text + cbNote + promoNote + localToolNote + commandGate.note }],
         structuredContent: { tool: "gf_exec", ok: execRes.ok, exitCode: execRes.exitCode,
           status: execRes.exitCode === 124 ? "TIMEOUT" : execRes.ok ? "PASS" : "FAIL",
           ...(fingerprint ? { failureFingerprint: fingerprint } : {}),
@@ -577,6 +630,22 @@ function executeV3ToolCallCore(
 
     case "gf_macro": {
       const action = typeof args.action === "string" ? args.action : "list";
+      if ((action === "run" || action === "recipe-run" || action === "task-run") && args.dryRun !== true) {
+        // v5 policy gate: every step the macro or task will execute is checked before anything runs.
+        const macroGate = evaluateMacroGate(rootDir, {
+          action,
+          command: "",
+          sessionId,
+          ...(typeof args.id === "string" && args.id.trim() ? { id: args.id.trim() } : {}),
+          ...(typeof args.instruction === "string" && args.instruction.trim() ? { instruction: args.instruction.trim() } : {}),
+          ...(args.overrideFailureStop === true ? { overrideFailureStop: true } : {}),
+          ...(typeof args.overrideReason === "string" ? { overrideReason: args.overrideReason } : {}),
+        });
+        if (macroGate.kind === "block") {
+          return { content: [{ type: "text", text: macroGate.message }],
+            structuredContent: { tool: "gf_macro", ok: false, status: "REJECTED", policyDecision: macroGate.decision } };
+        }
+      }
       if (action === "list") {
         const { macros, habits } = loadMacroStore(rootDir);
         const lines: string[] = [];
@@ -614,8 +683,9 @@ function executeV3ToolCallCore(
 
       if (action === "visualize") {
         const viz = generateKnowledgeGraphHtml(getWorkspaceAstIndex(rootDir));
+        const omitted = describeOmittedEdges(viz.omitted);
         return plainTextResponse(
-          `OK [knowledge-graph] Generated interactive HTML graph (${viz.nodeCount} nodes, ${viz.edgeCount} edges) -> ${viz.htmlPath}`
+          `OK [knowledge-graph] Generated interactive HTML graph (${viz.nodeCount} nodes, ${viz.edgeCount} edges)${omitted ? `; not shown, edge cap reached: ${omitted}` : ""} -> ${viz.htmlPath}`
         );
       }
       if (action === "brief") {
@@ -809,6 +879,63 @@ function executeV3ToolCallCore(
   }
 }
 
+const POLICY_DECISION_KINDS: readonly PolicyDecisionKind[] = ["ALLOW", "WARN", "ELICIT", "BLOCK"];
+
+/**
+ * What an edit leaves behind, for the evidence ledger: digests of the files it wrote, the
+ * policy verdict it carried and the transaction that can roll it back. Paths stay
+ * workspace-relative and no file content is persisted.
+ */
+function editEvidence(rootDir: string, result: V3ToolCallResponse, output: string): Pick<ToolEvidenceInput, "fileDigests" | "policyDecision" | "editTransactionId"> {
+  const structured = (result.structuredContent ?? {}) as Record<string, unknown>;
+  let fileDigests: Record<string, string> | undefined;
+  if (structured.status === "COMMITTED" && Array.isArray(structured.touchedFiles)) {
+    const digests: Record<string, string> = {};
+    for (const file of structured.touchedFiles) {
+      if (typeof file !== "string") continue;
+      const target = resolve(rootDir, file);
+      if (!target.startsWith(resolve(rootDir) + sep)) continue;
+      try { digests[file] = contentSha256(readFileSync(target, "utf8")); } catch { /* deleted or unreadable: nothing to digest */ }
+    }
+    if (Object.keys(digests).length > 0) fileDigests = digests;
+  }
+  let policyDecision: ToolEvidenceInput["policyDecision"];
+  const policy = structured.policyDecision;
+  if (policy && typeof policy === "object") {
+    const record = policy as Record<string, unknown>;
+    const kind = POLICY_DECISION_KINDS.find((value) => value === record.decision);
+    if (kind && typeof record.ruleId === "string" && typeof record.policyHash === "string") {
+      policyDecision = { decision: kind, ruleId: record.ruleId, policyHash: record.policyHash };
+    }
+  }
+  const proposalId = structured.proposalId;
+  // A direct commit names its transaction in the status line; a two-phase one in `proposalId`.
+  const editTransactionId = typeof proposalId === "string" && proposalId.startsWith("edit:")
+    ? proposalId
+    : output.match(/\[(edit:[0-9a-f-]{36})\]/)?.[1];
+  return {
+    ...(fileDigests ? { fileDigests } : {}),
+    ...(policyDecision ? { policyDecision } : {}),
+    ...(editTransactionId ? { editTransactionId } : {}),
+  };
+}
+
+const CONFIRMATION_ACTIONS: readonly HumanConfirmation["action"][] = ["accept", "decline", "cancel", "timeout"];
+
+/** The confirmation a human gave (MCP Elicitation, see `mcp-server.ts`), as far as it is well formed. */
+function confirmationOf(args: Record<string, unknown>): HumanConfirmation | undefined {
+  const value = args.humanConfirmation;
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  const action = CONFIRMATION_ACTIONS.find((candidate) => candidate === record.action);
+  if (record.via !== "elicitation" || !action) return undefined;
+  const noteHash = typeof record.noteHash === "string" && /^[0-9a-f]{64}$/.test(record.noteHash) ? record.noteHash : undefined;
+  return { via: "elicitation", action, ...(noteHash ? { noteHash } : {}) };
+}
+
+const UNRECORDED_NOTE =
+  "\n// [GraphFlow Evidence UNRECORDED] This call left no entry in the local evidence ledger (locked or unwritable).";
+
 export function executeV3ToolCall(
   name: string,
   args: Record<string, unknown> = {},
@@ -833,12 +960,23 @@ export function executeV3ToolCall(
       ...(typeof usage.inputTokens === "number" && Number.isFinite(usage.inputTokens) ? { inputTokens: usage.inputTokens } : {}),
       ...(typeof usage.outputTokens === "number" && Number.isFinite(usage.outputTokens) ? { outputTokens: usage.outputTokens } : {}),
     } : undefined;
+    const confirmation = confirmationOf(args);
     const receipt = appendToolEvidence(rootDir, { tool: name, output, durationMs: Date.now() - started, testStatus,
+      toolSchemaHash: toolSchemaHash(),
+      ...(name === "gf_edit" ? editEvidence(rootDir, result, output) : {}),
+      ...(confirmation ? { humanConfirmation: confirmation } : {}),
       ...(typeof args.taskId === "string" ? { taskId: args.taskId } : {}),
       ...(args.verifiedOutcome === "VERIFIED" || args.verifiedOutcome === "FAILED" ? { verifiedOutcome: args.verifiedOutcome } : {}),
       ...(observedModelUsage && Object.keys(observedModelUsage).length > 0 ? { observedModelUsage } : {}) });
-    result.structuredContent = { ...result.structuredContent, evidenceId: receipt.artifactHash };
-  } catch { /* Telemetry is best effort and never changes tool behavior. */ }
+    result.structuredContent = { ...result.structuredContent, evidenceId: receipt.artifactHash,
+      ledgerSeq: receipt.seq, ledgerHash: receipt.hash, evidenceStatus: "RECORDED" };
+  } catch {
+    // The call already ran. An entry that could not be written is reported, never dropped.
+    result.structuredContent = { ...result.structuredContent, evidenceStatus: "UNRECORDED" };
+    result.content = result.content.length > 0
+      ? [{ type: "text", text: `${result.content[0]!.text}${UNRECORDED_NOTE}` }, ...result.content.slice(1)]
+      : [{ type: "text", text: UNRECORDED_NOTE }];
+  }
   return result;
 }
 
@@ -856,8 +994,16 @@ export async function executeToolCallWithEscalation(
     if (!lsp) return result;
     const output = `${result.content[0]?.text ?? ""}\n${lsp.text}`;
     result.content = [{ type: "text", text: output }];
-    const evidence = appendToolEvidence(rootDir, { tool: name, output, durationMs: 0 });
-    result.structuredContent = { ...result.structuredContent, lspConfidence: "verified", evidenceId: evidence.artifactHash };
+    let evidence: LedgerEntry;
+    try {
+      evidence = appendToolEvidence(rootDir, { tool: name, output, durationMs: 0, toolSchemaHash: toolSchemaHash() });
+    } catch {
+      // The escalation was delivered but could not be recorded: say so instead of dropping the fact.
+      result.structuredContent = { ...result.structuredContent, lspConfidence: "verified", evidenceStatus: "UNRECORDED" };
+      return result;
+    }
+    result.structuredContent = { ...result.structuredContent, lspConfidence: "verified", evidenceId: evidence.artifactHash,
+      ledgerSeq: evidence.seq, ledgerHash: evidence.hash, evidenceStatus: "RECORDED" };
   } catch { /* An unavailable server must leave the fast AST result intact. */ }
   return result;
 }

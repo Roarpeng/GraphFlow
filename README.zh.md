@@ -7,16 +7,28 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
 [![VS Code Marketplace](https://img.shields.io/badge/VS%20Code-roarpeng.graphflow-blue)](https://marketplace.visualstudio.com/items?itemName=roarpeng.graphflow)
 
-**面向编码 agent 的省 Token 外科手术引擎。** 当前 package 版本为 v3.9.2；此工作区包含 v4 本地安全与证据升级。仍只提供四个确定性 MCP 工具。
+**面向编码 agent 的省 Token 外科手术引擎。** 当前 package 版本为 v4.0.0。仍只提供四个确定性 MCP 工具，全部本地运行；4.0 在 3.x 引擎之上加入了本地安全升级与变更门禁。
+
+## 4.0.0 的新内容
+
+- **变更门禁。** 一个受版本管理的策略文件，把每次 `gf_edit`、`gf_exec`、`gf_macro` 调用变成唯一裁决：`ALLOW`、`WARN`、`ELICIT`（由人确认）或 `BLOCK`。
+- **架构不变量即数据。** `forbidImport`、`forbidCallInPath`、`requireWrapper`、`signatureFreeze`，对照 AST 检查，只计一次改动引入的东西。
+- **PR 验证。** `graphflow verify-pr` 从 diff 重建这次改动，并用基分支的策略裁决；为 CI 输出 SARIF 报告和一份证明。
+- **证据账本。** 每次工具调用都以哈希链条目追加；`graphflow verify-ledger` 重算这条链。
+- **可恢复的编辑。** prepare/commit 提案、崩溃后 `graphflow recover`、撤销用 `graphflow rollback`。
+- **调用点精度。** 爆炸半径里的每个调用点带证据层级：`proven`、`typed` 或 `heuristic`。
+- **仓库审计。** `graphflow audit-repo` 报告变更风险，并用 `--mine-rules` 给出候选不变量。
+
+细节见下文；[演进开发指南](./docs/graphflow-v4-dev-guide.html)是 4.0 门禁所依据的方案。
 
 ## 四个外科手术工具
 
 | 工具 | 能力 |
 | :--- | :--- |
-| `gf_read` | 精确切片符号（`file.ts#fn`），自动跨文件类型闭合 + 爆炸半径调用点；中英双语关键词检索（`q: "启动 / launch"`）；AST 骨架折叠（−93% token）。 |
-| `gf_edit` | 符号/行级编辑与跨仓重命名；写前契约检查、可选 prepare/commit、SHA 冲突检测及多文件恢复日志。 |
-| `gf_exec` | `affected-tests` 最多六跳反向导入路由；结构化验证状态、失败指纹与重复失败停止。`run:true` 执行，否则预览。 |
-| `gf_macro` | 本地习惯宏与可验证配方。有副作用的宏需 propose → approve → activate；命令参数以 argv 执行，codemod 走编辑事务。 |
+| `gf_read` | 精确切片符号（`file.ts#fn`），跨文件类型闭合 + 爆炸半径调用点；中英双语关键词检索（`q: "启动 / launch"`）；AST 骨架折叠（−93% token）。 |
+| `gf_edit` | 符号/行级编辑与跨仓重命名，带写前检查、可选的 prepare/commit 提案、SHA 冲突检查和可恢复的多文件提交。 |
+| `gf_exec` | `affected-tests` 路由（最多六跳反向导入），或任意命令的脱水输出：一行 `PASS` 回执、5 行失败源码窗口、三次罢工熔断。`run:true` 执行，否则预览。 |
+| `gf_macro` | 本地习惯宏与可验证配方。有副作用的宏需 propose → approve → activate；命令模板以 argv 执行，codemod 走编辑事务。 |
 
 ## Prompt Reflex
 
@@ -25,8 +37,6 @@
 - **第一档 —— 提示词钩子**（自动注册）：ZCode、Claude Code、Codex CLI、Gemini CLI、Cursor、Windsurf、Trae、Qoder、Kimi Code、Continue CLI。
 - **第二档 —— 注入/改写**：OpenCode、Kilo Code、Cline（Unix）、DeepSeek Harness。
 - **第三档 —— 回退**（`gf_macro` MCP）：VS Code Copilot、Zed、Claude Desktop、PearAI、Antigravity、Roo Code（已归档）。
-
-逐宿主配置与安全说明：[docs/prompt-reflex.md](./docs/prompt-reflex.md)。
 
 ## 快速开始
 
@@ -66,19 +76,48 @@ Marketplace / Open VSX 搜索 "GraphFlow"（`roarpeng.graphflow`）——预构�
 
 | 命令 | 用途 |
 | :--- | :--- |
-| `graphflow install [--workspace] [--agents <id1,id2>]` | 注册 MCP + Skill + Rules + Hooks（钩子合并，保留用户条目） |
-| `graphflow uninstall [--agents <id1,id2>] [--all]` | 移除 GraphFlow 注册（仅自有条目）；默认检测到的 agent，`--all` 清理全部 |
+| `graphflow install [--workspace] [--agents <id1,id2>]` | 在检测到的 agent 里注册 MCP + Skill + Rules + Hooks（合并宿主钩子，保留用户条目） |
+| `graphflow uninstall [--agents <id1,id2>] [--all]` | 移除 GraphFlow 注册（仅自有条目）；默认为检测到的 agent，`--all` 清理全部配置 |
 | `graphflow status [--agents <id1,id2>] [--all]` | 各 agent 注册状态（`[MCP ✓] [Skill ✓] [Rule -] [Hook ✓]`） |
-| `graphflow read [targets...] [-q <query>] [--skeleton] [--dedup]` | 终端外科读取 |
-| `graphflow edit <file> [--symbol <sym>] [--new <code>] [--rename <name>]` | 外科编辑 / 重命名 |
-| `graphflow exec [cmd] [--run] [--root <dir>]` | affected-tests 路由或任意命令脱水执行（`--run` 才执行） |
-| `graphflow macro <list\|run\|save\|mine\|mine-git> [id] [args...]` | 宏与 git 共变挖掘 |
+| `graphflow read [targets...] [-q <query>] [--detail locate\|summary\|code\|closure] [--max-output-tokens N]` | 外科读取、回执与游标分页 |
+| `graphflow edit <file> [--symbol <sym>] [--new <code>] [--prepare]` / `graphflow edit --proposal-id <id>` | 准备或提交一次受保护的编辑；只有在有意做兼容覆盖时才加 `--policy warn` |
+| `graphflow exec [cmd] [--run] [--plan-only] [--verify-level fast\|safe\|full]` | 受影响测试计划，或带结构化测试证据的命令 |
+| `graphflow macro <list\|propose\|approve\|activate\|revoke\|run\|verify\|recipe-run> [id]` | 宏信任与可验证配方 |
 | `graphflow task <list\|show\|record\|run\|log\|harvest>` | 本地任务反射：记录、提升重复指令、离线回放 |
-| `graphflow reflect "<instruction>" [args...]` | 本地运行已记录/近似的任务指令（未知返回 MISS） |
+| `graphflow reflect "<instruction>" [args...]` | 在本地运行与该指令对应的已记录或近似任务（未知返回 MISS） |
+| `graphflow flywheel [--prune] [--ttl-days N]` | 会话日志健康检查：待处理片段积压、状态分布、最旧条目年龄、超过 TTL 的数量；`--prune` 删除超过 TTL 天数（默认 30）的待处理片段，其他种类保留 |
+| `graphflow policy [check\|explain\|invariants]` | 仓库策略（`graphflow.policy.json`，JSONC）：查看它、解释某个文件或命令的裁决，或在工作区上运行它的架构不变量 |
+| `graphflow verify-ledger [--json]` | 重算本地证据账本的哈希链（exit 1 = 链已断） |
+| `graphflow verify-pr --base <ref> [--head <ref>] [--run-tests] [--format text\|md\|json\|sarif]` | 由基分支策略裁决的独立 PR 验证：受保护路径、爆炸半径、调用点参数个数、架构不变量、受影响的测试。退出码 0 通过、1 严格门禁失败、2 无法验证 |
+| `graphflow audit-repo [--days N] [--mine-rules]` | 离线变更风险报告（热点、经常一起改的文件、没有测试的文件）；`--mine-rules` 从修复提交和共变对里给出候选不变量——只是建议，不写任何东西 |
+| `graphflow recover` / `graphflow rollback --last \| <transaction-id>` | 完成一次被崩溃打断的编辑事务 / 撤销一次已提交的 |
 | `graphflow hook <pre-tool\|post-tool\|user-prompt> [--protocol generic\|cursor\|gemini]` | 宿主钩子拦截入口（内部） |
 | `graphflow graph` / `graphflow brief` | 知识图谱 HTML 导出 / 跨 agent 交接简报 |
 | `graphflow doctor parsers [--strict]` / `graphflow parsers` | tree-sitter 引擎诊断（`--strict` 无真 AST 时非零退出） |
 | `graphflow version \| help` | 版本 / 用法 |
+
+## 变更门禁
+
+仓库根目录下一个受版本管理的策略文件 `graphflow.policy.json`（带注释的 JSON），会变成每次 `gf_edit`、`gf_exec`、`gf_macro` 调用的唯一裁决：`ALLOW`、`WARN`、`ELICIT`（由人确认）或 `BLOCK`。默认是 `advisory`，此时 `BLOCK` 以警告形式报告；`enforcement: "strict"` 才真正拦截。没有这个文件就是没有规则。
+
+**架构不变量**是把团队规则写成数据、再编译成 AST 断言——不用 LLM，本地和 CI 得到同一个答案：
+
+| 种类 | 规则 | 示例 |
+| :--- | :--- | :--- |
+| `forbidImport` | 匹配 `in` 的文件不得导入 `from` | controller 永远不导入 `@prisma/client` |
+| `forbidCallInPath` | 匹配 `in` 的文件不得调用 `call`（可选：仅限从 `from` 导入的绑定） | verifier 里不得出现来自 `node:child_process` 的 `execSync` |
+| `requireWrapper` | 在匹配 `in` 的文件里，`call` 只能是从 `wrapper` 导入的那个绑定 | 裁决只来自 `policy-engine.ts` |
+| `signatureFreeze` | 声明在 `in` 里的 `symbol` 保持参数名不变 | 公开库函数保持它的参数 |
+
+一条规则只报告一次改动**引入**的东西：基线在 `verify-pr` 里是 merge base，在 `gf_edit` 里是文件的当前内容。在规则存在之前就违反规则的代码永远不会阻塞 pull request。`gf_edit` 默认只警告，在 `strict` 下拒绝编辑。每条规则对应一个有独立 id 的 SARIF 规则。`graphflow audit-repo --mine-rules` 给出候选；`graphflow policy invariants` 显示工作区当前违反了什么——一条规则只有在主分支上读作 `OK` 之后，才可以在 CI 里拦截。规则看的是名字而不是类型：`service.fetch()` 不是 `fetch`，所以才有 `receiver.name` 和 `from`。决策记录：[ADR-006](./docs/adr/0006-policy-in-repository-root.md)、[ADR-007](./docs/adr/0007-architecture-invariants-are-data.md)。
+
+在本仓库实测（`tests/invariants.test.ts`，Windows）：6 条规则覆盖 `src/` 的 42 个文件，进程热起来后 **36–60 ms**，新起的 `graphflow policy invariants` 进程里 **100–210 ms**（十次运行）。
+
+**证据账本。** 每次工具调用都以哈希链条目（schema 2）的形式追加到 `.graphflow/evidence-ledger.jsonl`；`graphflow verify-ledger` 重算这条链。条目写不进去的调用会在响应里说明 `UNRECORDED`，而不是暗示记录存在。在这台 Windows 机器上实测：每次工具调用的追加耗时 3–5 ms，从 100 条到 1 万条都如此（进程内第一次要问 git，23–42 ms）；校验 1 万条需要 70–150 ms。六个进程同时追加仍在同一条链上（`tests/evidence-ledger.test.ts`）。被修改、删除、重排或伪造的行会打断链；从末尾整条删除、或重算哈希改写尾部则不会——哈希链没有密钥，所以要把链头哈希锚定在别处（CI 的证明）才能发现这类改动。
+
+**PR 验证。** `graphflow verify-pr --base origin/main` 从 `git diff base...head` 重建这次改动，自己路由受影响的测试，并用**基分支**的策略裁决所有事项，所以 pull request 无法放宽衡量它的那道门禁。advisory 模式永远不会让命令失败。库使用者可以用 `registerGateExtension()`（实验性）从代码里追加发现；策略文件里没有任何东西能触发代码执行。
+
+**调用点精度。** 每个调用点带有它的证据层级——`proven`（由语义索引解析）、`typed`（接收者的声明类型）或 `heuristic`（名字匹配）——`blastRadius.countTier: "proven"` 只计第一种。在 `npm run bench -- --precision` 的人工标注夹具上（[基线](./benchmarks/precision.md)）：12 个标注调用点召回 100%；`proven` 11 真、0 假；`heuristic` 1 真、5 假。这些夹具量的是本仓库的情形，不是对其他代码的保证。
 
 ## 环境变量与调优
 
@@ -91,20 +130,24 @@ Marketplace / Open VSX 搜索 "GraphFlow"（`roarpeng.graphflow`）——预构�
 | `GRAPHFLOW_NAME_INDEX` | 开 | 逐文件标识符集合，用于在不读源码的情况下预过滤爆炸半径候选。`=0` 回退为原文扫描。 |
 | `GRAPHFLOW_AST_CACHE` | 开 | `.graphflow/ast-cache/` 下的 AST 分片持久化。 |
 | `GRAPHFLOW_GRAPH_DEBUG` | 关 | 打印知识图谱构建的分阶段耗时。 |
+| `GRAPHFLOW_GRAPH_MAX_EDGES` | `5000` | 单个知识图谱的边数上限。文档链接边最先入图，共变边优先于 `calls` 边；HTML、JSON 和 `visualize` 的返回都会写明省略了什么。 |
 
 在 9 902 文件的合成工作区实测：单符号读取（含爆炸半径）**0.62–0.69 s**，知识图谱无改动重建 **0.17–0.28 s**、改 1 个文件 **约 1.7 s**、全冷建 **约 30 s**。
 
 ## 开发
 
 ```bash
-npm install && npm test        # 40 个测试文件（含 MCP stdio e2e）
+npm install && npm test        # 全量测试（含 MCP stdio e2e）
 npm run build                  # tsc → dist/
 npm run bench                  # 本地基准 → benchmarks/latest.md
+npm run bench -- --precision   # 标注夹具上的调用点精度 → benchmarks/precision.md
 npm run verify:parsers         # 真 AST vs 结构化矩阵
 npm run preflight              # 发布前静态检查
+node scripts/v4-ab-report.mjs --check-corpus  # 校验 30 个任务的 v4 A/B 语料
 ```
 
 ## 文档
 
-- [Prompt Reflex —— 宿主矩阵与配置](./docs/prompt-reflex.md)
+- [GraphFlow v5 演进开发指南](./docs/graphflow-v4-dev-guide.html) —— 4.0 变更门禁所依据的方案
+- [架构决策记录](./docs/adr/)
 - [VSIX 安装](./VSIX-INSTALL.md)

@@ -1,0 +1,8 @@
+{
+  "name": "barrel-shadow",
+  "purpose": "Known false-positive class: a barrel re-exports another module's function with the same name. The consumer never calls src/hub.ts#greet, so any counted call site for it is a false positive and must not be labelled proven or typed.",
+  "targets": [
+    { "file": "src/hub.ts", "symbol": "greet", "callers": [] },
+    { "file": "src/other.ts", "symbol": "greet", "callers": ["src/consumer.ts:3"] }
+  ]
+}

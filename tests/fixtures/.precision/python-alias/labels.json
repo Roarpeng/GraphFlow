@@ -1,0 +1,5 @@
+{
+  "name": "python-alias",
+  "purpose": "Python calls through a module alias and through a from-import. Both must be found.",
+  "targets": [{ "file": "py/hub.py", "symbol": "greet", "callers": ["py/caller.py:6", "py/caller.py:7"] }]
+}

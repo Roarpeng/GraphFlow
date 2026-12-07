@@ -1,0 +1,5 @@
+{
+  "name": "typed-receiver",
+  "purpose": "Method calls through a declared receiver type, including a subclass that inherits the method. Both must be found.",
+  "targets": [{ "file": "src/base.ts", "symbol": "Base.cancel", "callers": ["src/use.ts:4", "src/use.ts:5"] }]
+}

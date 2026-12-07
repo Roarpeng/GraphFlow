@@ -42,6 +42,7 @@ import {
 } from "./macro-engine.js";
 import { executeSurgicalRead, getWorkspaceAstIndex } from "./slicer.js";
 import { autoLogExecutedCommand } from "./task-reflector.js";
+import { evaluateNativeToolGate, evaluatePostEditGate } from "./policy-gate.js";
 
 export interface HostToolUsePayload {
   hook_event_name?: "PreToolUse" | "PostToolUse" | "preToolUse" | "postToolUse";
@@ -95,7 +96,8 @@ export interface PreToolInterceptOptions {
 
 export interface PreToolInterceptResult {
   intercepted: boolean;
-  action: "allow" | "fold-skeleton" | "session-dedup-hit" | "suggest-affected-tests";
+  /** `policy-*`: the repository policy spoke before the host ran the tool (v5). */
+  action: "allow" | "policy-deny" | "policy-warn" | "fold-skeleton" | "session-dedup-hit" | "suggest-affected-tests";
   reason?: string;
   replacementContent?: string;
   rawLines?: number;
@@ -109,7 +111,9 @@ export interface PreToolInterceptResult {
 
 export interface PostToolInterceptResult {
   intercepted: boolean;
-  action: "noop" | "dehydrate-bash" | "post-edit-guard";
+  /** `policy-*`: the repository policy spoke after the tool ran (v5). */
+  action: "noop" | "dehydrate-bash" | "post-edit-guard" | "policy-deny" | "policy-warn";
+  reason?: string;
   dehydratedText?: string;
   rawEstimatedTokens?: number;
   dehydratedTokens?: number;
@@ -138,6 +142,47 @@ export function interceptPreToolUse(
   const maxRawLines = options.maxRawLines ?? 250;
   const toolName = (payload.tool_name || "").trim();
   const input = payload.tool_input ?? {};
+
+  // 0. Repository policy gate (v5): runs before every native tool call, so a denied
+  //    command or a protected-path write is refused before the host executes it. The
+  //    verdict travels in the per-call protocol message, never in the conversation prefix.
+  const policy = evaluateNativeToolGate(rootDir, {
+    toolName,
+    input,
+    sessionId: options.sessionId ?? payload.session_id ?? "host-hook",
+  });
+  if (policy?.action === "deny") {
+    return {
+      intercepted: true,
+      action: "policy-deny",
+      reason: policy.reason,
+      hookProtocolOutput: {
+        decision: "block",
+        reason: policy.reason,
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason: policy.reason,
+        },
+      },
+    };
+  }
+  if (policy) {
+    return {
+      intercepted: true,
+      action: "policy-warn",
+      reason: policy.reason,
+      hookProtocolOutput: {
+        decision: "allow",
+        additionalContext: policy.reason,
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "allow",
+          additionalContext: policy.reason,
+        },
+      },
+    };
+  }
 
   // 1. Intercept native Read / View / read_file on large source files without bounded line range
   if (/^(Read|View|read_file|view_file)$/i.test(toolName)) {
@@ -408,9 +453,33 @@ export function interceptPostToolUse(
     }
 
     const relPath = normalizeRelPath(rootDir, rawFile);
+    // v5 edit-path breaker: the judgement `gf_edit` gets before it writes. Evaluated before
+    // the file is marked, so only a file this session had already edited can trip it.
+    const stop = evaluatePostEditGate(rootDir, { file: relPath, sessionId });
     const index = getWorkspaceAstIndex(rootDir);
     index.invalidateFile(relPath);
     markSessionFilesEdited(rootDir, sessionId, [relPath]);
+    // The change is already on disk; the verdict can only stop the next one.
+    if (stop && stop.kind !== "allow") {
+      const deny = stop.kind === "block";
+      const reason = deny ? stop.message : `[GraphFlow Policy WARN ${stop.decision.ruleId}] ${stop.note}`;
+      return {
+        intercepted: true,
+        action: deny ? "policy-deny" : "policy-warn",
+        reason,
+        hookProtocolOutput: deny
+          ? {
+              decision: "block",
+              reason,
+              hookSpecificOutput: { hookEventName: "PostToolUse", decision: "block", reason },
+            }
+          : {
+              decision: "allow",
+              additionalContext: reason,
+              hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: reason },
+            },
+      };
+    }
     const fileData = index.getFileAnalysis(relPath);
     const syntaxErrors =
       fileData?.ast.syntaxErrors.map((e) => ({ line: e.line, message: e.message })) ?? [];

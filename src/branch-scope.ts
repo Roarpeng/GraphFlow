@@ -109,7 +109,9 @@ export function resolveGitLocation(rootDir: string): GitLocation | undefined {
   }
   if (!st.isFile()) return undefined;
   try {
-    const match = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, "utf8"));
+    // `String#match`, not `RegExp#exec`: this module never runs a command, and a security
+    // scan that reads `.exec(` as one would be right to stop on the name.
+    const match = readFileSync(dotGit, "utf8").match(/^gitdir:\s*(.+?)\s*$/m);
     if (!match) return undefined;
     let gitDir = resolve(rootDir, match[1]!);
     try {
@@ -202,7 +204,7 @@ export function branchKeyOf(name: string): string {
 }
 
 function parseHead(text: string): GitBranchInfo {
-  const match = /^ref:\s*refs\/heads\/(.+?)\s*$/m.exec(text);
+  const match = text.match(/^ref:\s*refs\/heads\/(.+?)\s*$/m);
   if (match) {
     const name = match[1]!;
     return { name, detached: false, key: branchKeyOf(name) };

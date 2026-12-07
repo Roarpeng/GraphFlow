@@ -1637,6 +1637,12 @@ export function getSemanticIndex(rootDir: string): SemanticIndex {
   return index;
 }
 
+/** The semantic index a workspace already has, if it has one. Never builds one: for callers that only pass on an invalidation. */
+export function peekSemanticIndex(rootDir: string): SemanticIndex | undefined {
+  const root = resolve(rootDir);
+  return indexByRoot.get(`${root}\u0000${branchScopeKey(root)}`);
+}
+
 /** Drops the cached semantic index for one root (or all roots) — used by tests. */
 export function clearSemanticIndexCache(rootDir?: string): void {
   if (rootDir === undefined) {

@@ -39,6 +39,16 @@ import { isTreeSitterAvailable } from "./tree-sitter-engine.js";
 
 const requireFromCli = createRequire(__filename);
 
+/** v5 change-gate commands, handled by `gate-cli.ts` (imported lazily in `main()`). */
+const GATE_COMMANDS: ReadonlySet<string> = new Set([
+  "policy",
+  "verify-ledger",
+  "verify-pr",
+  "audit-repo",
+  "recover",
+  "rollback",
+]);
+
 function readFlag(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
   if (idx >= 0 && idx + 1 < args.length) return args[idx + 1];
@@ -339,7 +349,15 @@ function printUsage(): void {
       "  graphflow task <list|show|record|run|log|harvest> [--step <cmd>] [--log <path>] [--json] [--root <dir>]",
       '  graphflow reflect "<instruction>" [args...] [--json] [--root <dir>]',
       "  graphflow flywheel [--prune] [--ttl-days N] [--root <dir>]",
-      "  graphflow hook <pre-tool|post-tool|user-prompt> [--protocol generic|cursor|gemini]",
+      "  graphflow hook <pre-tool|post-tool|user-prompt> [--protocol generic|cursor|gemini] [--deny-exit]",
+      "  graphflow policy [check|explain|invariants] [--file <path>] [--symbol <sym>] [--command <cmd>] [--root <dir>]",
+      "  graphflow recover [--root <dir>]",
+      "  graphflow rollback --last | <transaction-id> [--force] [--root <dir>]",
+      "  graphflow verify-ledger [--json] [--root <dir>]",
+      "  graphflow verify-pr --base <ref> [--head <ref>] [--run-tests] [--no-cache]",
+      "                      [--format text|md|json|sarif] [--out-md <file>] [--out-sarif <file>] [--out-json <file>]",
+      "  graphflow audit-repo [--days <n>] [--json] [--out <file.md>] [--out-html <file>] [--root <dir>]",
+      "  graphflow audit-repo --mine-rules [--days <n>] [--json] [--root <dir>]",
       "  graphflow version | help",
       "",
       "Notes:",
@@ -351,6 +369,18 @@ function printUsage(): void {
       "  DSH skill) then harvest to promote repeated instructions; `task harvest` is incremental.",
       "  flywheel: session-journal health check; --prune removes pending-episode entries older",
       "  than --ttl-days (default 30). Other kinds and unparsable lines are always kept.",
+      "  hook pre-tool --deny-exit: report a repository-policy denial as exit code 2 + stderr",
+      "  (hosts that read exit codes) instead of the JSON permissionDecision on stdout.",
+      "  policy: the repository policy is graphflow.policy.json at the repo root (JSONC);",
+      "  missing file = advisory defaults, strict + unparseable = fail closed.",
+      "  verify-ledger: recompute the local evidence-ledger hash chain (exit 1 = broken).",
+      "  verify-pr: the CI trust anchor; judges a pull request with the BASE-branch policy.",
+      "  exit 0 pass, 1 strict gate failure, 2 could not verify. Advisory never returns 1.",
+      "  audit-repo: offline report of where a change lands hardest and what has no test.",
+      "  audit-repo --mine-rules: candidate invariants from fix commits and co-change pairs;",
+      "  advice only, nothing is written (stdout stays empty when there is no candidate).",
+      "  policy invariants: run the policy's invariant rules on the working tree, rule by rule",
+      "  (exit 1 = a violation on this tree); a rule may block in CI only after it reads OK on main.",
     ].join("\n")
   );
 }
@@ -368,6 +398,14 @@ async function main(): Promise<void> {
 
   if (cmd === "help" || cmd === "--help" || cmd === "-h") {
     printUsage();
+    return;
+  }
+
+  // v5 change-gate commands live in gate-cli.ts and are imported lazily, so every other
+  // command keeps its cold start.
+  if (GATE_COMMANDS.has(cmd)) {
+    const { runGateCli } = await import("./gate-cli.js");
+    process.exitCode = await runGateCli(cmd, rest, rootDir);
     return;
   }
 
@@ -554,6 +592,13 @@ async function main(): Promise<void> {
         payload as unknown as Parameters<typeof interceptPreToolUse>[0],
         { rootDir: hookRoot }
       );
+      // Exit-code dialect for hosts that block on a non-zero status: a policy denial then
+      // goes to stderr with exit code 2 instead of the JSON decision on stdout.
+      if (res.action === "policy-deny" && rest.includes("--deny-exit")) {
+        process.stderr.write(`${res.reason ?? "Blocked by the repository policy."}\n`);
+        process.exitCode = 2;
+        return;
+      }
       process.stdout.write(`${JSON.stringify(res.hookProtocolOutput)}\n`);
       return;
     }

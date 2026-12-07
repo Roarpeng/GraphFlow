@@ -14,7 +14,12 @@ import {
   ListToolsRequestSchema,
   McpError,
 } from "@modelcontextprotocol/sdk/types.js";
-import { V3_TOOL_DEFINITIONS, executeToolCallWithEscalation } from "./mcp-tools.js";
+import type { ElicitRequestParams, ElicitResult } from "@modelcontextprotocol/sdk/types.js";
+import { contentSha256, discardEditProposal } from "./edit-transaction.js";
+import { appendToolEvidence, type HumanConfirmation } from "./evidence-ledger.js";
+import { V3_TOOL_DEFINITIONS, executeToolCallWithEscalation, toolSchemaHash, type V3ToolCallResponse } from "./mcp-tools.js";
+import { loadPolicy } from "./policy-engine.js";
+import { resolveSmartWorkspaceRoot, type SmartWorkspaceResolveOptions } from "./slicer.js";
 
 import { PACKAGE_VERSION } from "./version.js";
 // Version lives in its own module so the CLI never has to import this file (and with it
@@ -169,26 +174,192 @@ export interface ToolCallResponse {
   structuredContent?: Record<string, unknown>;
 }
 
+export interface ExecuteToolCallOptions {
+  /** Present only when the connected client declared the elicitation capability. */
+  elicit?: ElicitFn;
+  /** Overrides `ELICIT_TIMEOUT_MS`. */
+  elicitTimeoutMs?: number;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
 export async function executeToolCall(
-  call: ToolCall
+  call: ToolCall,
+  options: ExecuteToolCallOptions = {}
 ): Promise<ToolCallResponse & { structuredContent: Record<string, unknown> }> {
   const args = call.arguments ?? {};
   const envRoot = process.env.GRAPHFLOW_WORKSPACE_ROOT?.trim();
   const fallbackRoot = envRoot || process.cwd();
+  const resolveOpts: SmartWorkspaceResolveOptions = { preferActiveLease: !envRoot };
 
-  const v3Res = await executeToolCallWithEscalation(call.name, args, fallbackRoot, {
-    preferActiveLease: !envRoot,
-  });
-  const text = v3Res.content[0]?.text ?? "";
+  let response = await executeToolCallWithEscalation(call.name, args, fallbackRoot, resolveOpts);
+  // A change the policy will not write without a human (ELICIT) is on disk as a proposal
+  // only. Ask now; a yes commits it, anything else discards it.
+  const prepared = response.structuredContent;
+  const verdict = isRecord(prepared?.policyDecision) ? prepared.policyDecision : undefined;
+  const proposalId = prepared?.proposalId;
+  if (call.name === "gf_edit" && prepared?.status === "PREPARED" && verdict?.decision === "ELICIT" &&
+      typeof verdict.ruleId === "string" && typeof proposalId === "string") {
+    const rootDir = resolveSmartWorkspaceRoot(args, fallbackRoot, resolveOpts).rootDir;
+    const files = isRecord(prepared.baseHashes) ? Object.keys(prepared.baseHashes) : [];
+    const callSites = Number(String(verdict.reason ?? "").match(/(\d+) (?:proven )?call site/)?.[1]);
+    response = await confirmProtectedEdit(response, {
+      rootDir, args, ruleId: verdict.ruleId,
+      policyHash: typeof verdict.policyHash === "string" ? verdict.policyHash : "sha256:invalid",
+      files, callSites: Number.isFinite(callSites) ? callSites : undefined, proposalId, fallbackRoot, resolveOpts, options,
+    });
+  }
+  const text = response.content[0]?.text ?? "";
   const ok = !text.startsWith("ERR ") && !text.startsWith("FAIL ") && !text.startsWith("REJECTED ");
   return {
-    ...v3Res,
+    ...response,
     structuredContent: {
       tool: call.name,
       ok,
-      ...(v3Res.structuredContent ?? {}),
+      ...(response.structuredContent ?? {}),
     },
   };
+}
+
+// ── Human confirmation (MCP Elicitation) ─────────────────────────────────────────
+
+/** How long a confirmation dialog may stay open. A silent client is a decline, never a hang. */
+export const ELICIT_TIMEOUT_MS = 120_000;
+
+export type ElicitFn = (params: ElicitRequestParams) => Promise<ElicitResult>;
+
+/** What a human is asked to approve. */
+export interface ConfirmationSummary {
+  ruleId: string;
+  files: string[];
+  callSites?: number;
+}
+
+export type ConfirmationOutcome =
+  /** The host cannot show a dialog: the change waits as a proposal, which works on every host. */
+  | { kind: "unsupported" }
+  | { kind: "confirmed"; confirmation: HumanConfirmation }
+  | { kind: "refused"; confirmation: HumanConfirmation };
+
+/**
+ * Ask a human whether a protected change may be written. `elicit` is `undefined` when the
+ * client did not declare the elicitation capability: nothing is waited for then. A dialog
+ * that is declined, cancelled or left unanswered past `timeoutMs` is a refusal.
+ */
+export async function requestHumanConfirmation(
+  elicit: ElicitFn | undefined,
+  summary: ConfirmationSummary,
+  timeoutMs: number = ELICIT_TIMEOUT_MS
+): Promise<ConfirmationOutcome> {
+  if (!elicit) return { kind: "unsupported" };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const reach = Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : ELICIT_TIMEOUT_MS;
+  const answer = await Promise.race([
+    elicit({
+      message: `[GraphFlow Policy ${summary.ruleId}] This change writes ${summary.files.length} protected file(s)` +
+        `${summary.callSites === undefined ? "" : ` and reaches ${summary.callSites} call site(s)`}: ${summary.files.join(", ")}. Approve writing it?`,
+      requestedSchema: {
+        type: "object",
+        properties: {
+          approve: { type: "boolean", title: "Approve this change" },
+          reason: { type: "string", title: "Review note (stored as a hash in the evidence ledger)", maxLength: 200 },
+        },
+        required: ["approve"],
+      },
+    }),
+    new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), reach);
+    }),
+  ]);
+  if (timer !== undefined) clearTimeout(timer);
+  if (answer === undefined) return { kind: "refused", confirmation: { via: "elicitation", action: "timeout" } };
+  const content = isRecord(answer.content) ? answer.content : undefined;
+  if (answer.action === "accept" && content?.approve === true) {
+    const note = typeof content.reason === "string" ? content.reason.trim().slice(0, 200) : "";
+    return {
+      kind: "confirmed",
+      confirmation: { via: "elicitation", action: "accept", ...(note ? { noteHash: contentSha256(note) } : {}) },
+    };
+  }
+  return { kind: "refused", confirmation: { via: "elicitation", action: answer.action === "decline" ? "decline" : "cancel" } };
+}
+
+interface ProtectedEditContext {
+  rootDir: string;
+  args: Record<string, unknown>;
+  ruleId: string;
+  policyHash: string;
+  files: string[];
+  callSites: number | undefined;
+  proposalId: string;
+  fallbackRoot: string;
+  resolveOpts: SmartWorkspaceResolveOptions;
+  options: ExecuteToolCallOptions;
+}
+
+const UNRECORDED = "\n// [GraphFlow Evidence UNRECORDED] The decision could not be written to the local evidence ledger.";
+
+/** One entry for a decision the tool itself did not record (a refused change writes nothing). */
+function recordDecision(context: ProtectedEditContext, output: string, confirmation: HumanConfirmation | undefined): boolean {
+  try {
+    appendToolEvidence(context.rootDir, {
+      tool: "gf_edit", output, durationMs: 0,
+      policyDecision: { decision: "ELICIT", ruleId: context.ruleId, policyHash: context.policyHash },
+      ...(confirmation ? { humanConfirmation: confirmation } : {}),
+      toolSchemaHash: toolSchemaHash(),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const withNote = (response: V3ToolCallResponse, note: string): V3ToolCallResponse => ({
+  ...response,
+  content: response.content.length > 0
+    ? [{ type: "text", text: `${response.content[0]!.text}${note}` }, ...response.content.slice(1)]
+    : [{ type: "text", text: note }],
+});
+
+/** Resolve a prepared, protected change: commit it on a human's yes, discard it otherwise. */
+async function confirmProtectedEdit(
+  prepared: V3ToolCallResponse,
+  context: ProtectedEditContext
+): Promise<V3ToolCallResponse> {
+  const { rootDir, args, ruleId, files, proposalId, fallbackRoot, resolveOpts, options } = context;
+  // One dialog is one approval. A rule that asks for more approvers needs a review, not a dialog.
+  const rule = loadPolicy(rootDir);
+  const approvers = rule.status === "loaded"
+    ? rule.policy.protectedPaths.find((candidate) => `protected-path:${candidate.pattern}` === ruleId)?.minApprovers
+    : undefined;
+  const outcome: ConfirmationOutcome = approvers !== undefined && approvers > 1
+    ? { kind: "unsupported" }
+    : await requestHumanConfirmation(options.elicit, { ruleId, files, ...(context.callSites !== undefined ? { callSites: context.callSites } : {}) }, options.elicitTimeoutMs);
+
+  if (outcome.kind === "confirmed") {
+    // The commit quotes the rule on the human's behalf; the ledger entry carries the answer.
+    return executeToolCallWithEscalation("gf_edit", {
+      ...args, mode: "commit", proposalId, policyAck: ruleId, humanConfirmation: outcome.confirmation,
+    }, fallbackRoot, resolveOpts);
+  }
+  if (outcome.kind === "unsupported") {
+    const how = approvers !== undefined && approvers > 1
+      ? `the rule needs ${approvers} approvers, so it is settled by a pull request review`
+      : 'this host cannot show a confirmation dialog, so a human approves the commit itself';
+    return withNote(prepared, `\n// [GraphFlow Policy ${ruleId}] Nothing is written yet: ${how}. ` +
+      `Commit with mode="commit", proposalId="${proposalId}", policyAck="${ruleId}" once approved.`);
+  }
+
+  // Refused: the proposal must not stay committable by the agent on its own.
+  discardEditProposal(rootDir, proposalId);
+  const { confirmation } = outcome;
+  const verb = confirmation.action === "timeout" ? "did not answer in time" : confirmation.action === "cancel" ? "dismissed the dialog" : "declined";
+  const structured: Record<string, unknown> = { ...(prepared.structuredContent ?? {}), status: "ABORTED" };
+  delete structured.proposalId;
+  const recorded = recordDecision(context, `ELICIT ${confirmation.action} ${ruleId} ${files.join(",")}`, confirmation);
+  const aborted: V3ToolCallResponse = { ...prepared, structuredContent: structured };
+  return withNote(aborted, `\n// [GraphFlow Policy ${ruleId}] The human ${verb}: nothing was written and the proposal was discarded.${recorded ? "" : UNRECORDED}`);
 }
 
 export interface JsonRpcRequest {
@@ -213,7 +384,12 @@ export interface McpServer {
   sdkServer: Server;
 }
 
-export function createMcpServer(): McpServer {
+export interface McpServerOptions {
+  /** Overrides `ELICIT_TIMEOUT_MS` for the confirmation dialog. */
+  elicitTimeoutMs?: number;
+}
+
+export function createMcpServer(options: McpServerOptions = {}): McpServer {
   const tools = getToolDefinitions();
 
   const sdkServer = new Server(
@@ -227,6 +403,15 @@ export function createMcpServer(): McpServer {
       },
     }
   );
+
+  // A confirmation dialog needs a server-to-client request, which only a real transport can
+  // carry, and a client that declared the capability in its initialization handshake.
+  const callOptions = (): ExecuteToolCallOptions => ({
+    ...(sdkServer.getClientCapabilities()?.elicitation !== undefined
+      ? { elicit: (params: ElicitRequestParams) => sdkServer.elicitInput(params) }
+      : {}),
+    ...(options.elicitTimeoutMs !== undefined ? { elicitTimeoutMs: options.elicitTimeoutMs } : {}),
+  });
 
   sdkServer.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
   sdkServer.setRequestHandler(CallToolRequestSchema, async (request) => {
@@ -242,7 +427,7 @@ export function createMcpServer(): McpServer {
     // Newer SDK CallToolRequest handler signatures type the result against the
     // full ServerResult union (tasks et al.); our shape satisfies the wire
     // contract, so assert through it.
-    const result = await executeToolCall({ name, arguments: args });
+    const result = await executeToolCall({ name, arguments: args }, callOptions());
     return result as unknown as import("@modelcontextprotocol/sdk/types.js").CallToolResult;
   });
 

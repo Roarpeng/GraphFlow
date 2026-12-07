@@ -1,0 +1,5 @@
+{
+  "name": "duck-receiver",
+  "purpose": "Known false-positive class: a same-named method on a receiver whose type has nothing to do with the target class. typed.ts:6 is excluded by the receiver's declared type; duck.ts:5 has no declared type and may only ever be a heuristic match.",
+  "targets": [{ "file": "src/a.ts", "symbol": "A.cancel", "callers": ["src/typed.ts:5"] }]
+}

@@ -27,7 +27,9 @@ export function resolvePackageVersion(): string {
     }
   }
 
-  return "3.7.0";
+  // Neither file is readable: the install is not laid out as a package. `0.0.0` says so; a
+  // copied release number would claim a version this install may not have.
+  return "0.0.0";
 }
 
 export const PACKAGE_VERSION = resolvePackageVersion();

@@ -1,6 +1,6 @@
 ---
 name: graphflow
-version: 3.9.2
+version: 4.0.0
 display_name: GraphFlow 外科手术级代码引擎
 display_name_en: GraphFlow Surgical Code Engine
 author: roarpeng

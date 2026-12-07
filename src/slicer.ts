@@ -17,6 +17,7 @@ import {
 } from "./ast-engine.js";
 import { computeBlastRadius, formatBlastRadiusText } from "./blast-radius.js";
 import { getWorkspaceNameIndex } from "./name-index.js";
+import { peekSemanticIndex } from "./semantic-index.js";
 import {
   SUPPORTED_DOC_EXTS,
   buildDocCodeLinks,
@@ -889,6 +890,16 @@ class WorkspaceAstIndex {
     this.pendingAstShards.clear();
     if (!astDiskCacheEnabled() || this.astDiskWritable === false) return 0;
 
+    // A workspace that is gone has nothing to cache for. The flush that runs on process
+    // exit comes after a deleted checkout, or after a test removed its temporary
+    // directory, and creating `.graphflow` there brought the directory back with nothing
+    // in it but a cache.
+    try {
+      if (!statSync(this.rootDir).isDirectory()) return 0;
+    } catch {
+      return 0;
+    }
+
     const dir = join(this.rootDir, AST_DISK_CACHE_DIR_REL);
     try {
       ensureGraphflowDir(this.rootDir);
@@ -966,6 +977,9 @@ class WorkspaceAstIndex {
     this.stateCache.delete(normalized);
     this.pendingAstShards.delete(normalized);
     this.lastScanMs = 0;
+    // The semantic index fingerprints the same files but re-checks them on a throttle. Left
+    // alone it answered the next gate or rename from the pre-edit graph for up to 50 ms.
+    peekSemanticIndex(this.rootDir)?.invalidate(normalized);
   }
 }
 

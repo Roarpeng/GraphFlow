@@ -1,0 +1,47 @@
+{
+  // GraphFlow repository policy (ADR-006). It lives at the repository root on purpose:
+  // `.graphflow/` is self-ignored, so a policy stored there would never reach git or CI.
+  // CI (`graphflow verify-pr`) always evaluates with the BASE-BRANCH version of this file.
+  "version": 1,
+  // advisory: BLOCK verdicts are reported as warnings. Switch to "strict" only after the
+  // gate has run on this repository for a while with zero false blocks (SEC-06, c15).
+  "enforcement": "advisory",
+  "protectedPaths": [
+    { "pattern": "LICENSE", "action": "block" },
+    { "pattern": "NOTICE", "action": "block" },
+    // The tools/list wire definitions sit in every host's cached prefix (ADR-002).
+    { "pattern": "src/mcp-server.ts", "action": "elicit", "minApprovers": 1 },
+    { "pattern": ".github/workflows/**", "action": "elicit", "minApprovers": 1 }
+  ],
+  // Counted against the real call-site total of the edited symbol(s). ELICIT forces the
+  // two-phase prepare/commit flow; the commit must quote the rule id via policyAck.
+  "blastRadius": { "warnCallSites": 12, "elicitCallSites": 40, "blockCallSites": 80 },
+  "tests": { "requireAffectedTestsOnPr": true, "maxHops": 6 },
+  "circuitBreaker": { "maxConsecutiveFailures": 3, "onTrip": "block" },
+  "commands": {
+    // JSON string escapes: \\s is the regex \s. Matching is case-insensitive.
+    "denyPatterns": [
+      "git\\s+push\\s+.*--force",
+      "rm\\s+-rf\\s+(/|~|\\.)",
+      "DROP\\s+TABLE"
+    ]
+  },
+  // Architecture invariants (M6): deterministic rules over the AST, run by `gf_edit`
+  // (a warning; a rejection under strict) and by `verify-pr`. Only a violation a change
+  // introduces counts, so a rule may be added while older code still violates it.
+  // `graphflow policy invariants` lists what this branch has.
+  "invariants": [
+    { "id": "no-test-imports-in-src", "kind": "forbidImport", "in": "src/**", "from": "tests/**",
+      "message": "production code does not import from the test tree" },
+    // The CI trust anchor runs git through an argv array, never a shell.
+    { "id": "verifier-never-shells-out", "kind": "forbidCallInPath", "in": "src/pr-verifier.ts", "call": "execSync", "from": "node:child_process",
+      "message": "verify-pr runs its commands without a shell" },
+    { "id": "verdicts-from-policy-engine", "kind": "requireWrapper", "in": "src/**", "call": "evaluatePolicy", "wrapper": "src/policy-engine.ts",
+      "message": "a verdict is computed by the policy engine, never re-implemented" },
+    // The public library surface (`src/index.ts` re-exports these): callers depend on the
+    // parameter order.
+    { "id": "ledger-append-signature", "kind": "signatureFreeze", "in": "src/evidence-ledger.ts", "symbol": "appendToolEvidence", "params": ["rootDir", "input"] },
+    { "id": "pr-verifier-signature", "kind": "signatureFreeze", "in": "src/pr-verifier.ts", "symbol": "verifyPullRequest", "params": ["rootDir", "options"] },
+    { "id": "policy-parse-signature", "kind": "signatureFreeze", "in": "src/policy-engine.ts", "symbol": "parsePolicyText", "params": ["text"] }
+  ]
+}
