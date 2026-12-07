@@ -278,6 +278,11 @@ async function gateCli(cmd: string, rest: string[], rootDir: string): Promise<{ 
     symlinkSync(root, linked, process.platform === "win32" ? "junction" : "dir");
     try {
       assert.equal(normalizePolicyPath(root, join(linked, "src", "auth", "session.ts")), "src/auth/session.ts");
+      // Not there yet, and spelled through the alias: the missing tail hangs below the real
+      // root instead of being measured against it. macOS reaches its temporary directory
+      // through `/var` and GitHub's Windows runners spell it `RUNNER~1`; both failed here.
+      assert.equal(normalizePolicyPath(linked, join(linked, "not-yet", "deep", "LICENSE")), "not-yet/deep/LICENSE");
+      assert.equal(normalizePolicyPath(linked, "not-yet/deep/LICENSE"), "not-yet/deep/LICENSE");
     } finally {
       unlinkSync(linked);
     }

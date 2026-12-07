@@ -10,7 +10,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { runGateCli } from "../src/gate-cli.js";
@@ -55,6 +55,26 @@ function makeRepo(prefix: string, files: Record<string, string>, policy?: string
 const commit = (root: string, message: string): void => {
   git(root, ["add", "-A"]);
   git(root, ["commit", "-q", "-m", message]);
+};
+
+/** A second spelling of `target`: a junction on Windows, a symbolic link elsewhere. */
+const aliasOf = (target: string): string => {
+  const link = `${target}-alias`;
+  symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+  return link;
+};
+
+/** Remove a link without following it to its target. */
+const removeAlias = (link: string): void => {
+  try {
+    unlinkSync(link);
+  } catch {
+    try {
+      rmSync(link, { force: true });
+    } catch {
+      // already gone
+    }
+  }
 };
 
 /** The index tolerates 5 s of stat staleness; a test switches branches inside that window. */
@@ -131,6 +151,58 @@ let broken: PrVerificationReport | undefined;
     assert.ok(report.index.files >= 4, `${report.index.files} files indexed`);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// ── 1b. The same pull request, from a checkout reached through an alias ─────────────
+// macOS reaches its temporary directory through `/var`, GitHub's Windows runners spell it
+// `RUNNER~1`, and `git rev-parse --show-toplevel` prints the physical path in both. The
+// policy path once came out of comparing it with the caller's spelling: it left the
+// repository, no base policy was found, and a strict policy that had to fail the pull
+// request passed it.
+{
+  const root = makeRepo("gf-pr-alias-", TS_FILES, STRICT_POLICY);
+  const alias = aliasOf(root);
+  try {
+    write(root, "src/hub.ts", "export function greet(name: string, greeting: string): string {\n  return `${greeting} ${name}`;\n}\n");
+    write(root, "graphflow.policy.json", JSON.stringify({ version: 1, enforcement: "advisory" }));
+    commit(root, "pr");
+    const report = verify(alias);
+    assert.equal(report.status, "FAIL", "the base policy was read, not presumed missing");
+    assert.equal(report.enforcement, "strict");
+    assert.equal(report.policySource, "base-branch");
+    assert.equal(findingsOf(report, "policy-missing").length, 0);
+    assert.equal(report.policyChange.changed, true, "the loosened policy was compared with the base one");
+    assert.deepEqual(locationsOf(report, "call-site-arity-mismatch"), ["src/a.ts:3", "src/b.ts:3", "tests/hub.test.ts:4"]);
+  } finally {
+    removeAlias(alias);
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  // A workspace that is one package of the repository: paths stay relative to it and
+  // scoped to it, whichever way the caller spelled it.
+  const nested = makeRepo("gf-pr-nested-", {
+    "README.md": "# Monorepo\n",
+    "packages/app/graphflow.policy.json": STRICT_POLICY,
+    "packages/app/src/hub.ts": HUB,
+    "packages/app/src/a.ts": caller("a"),
+    "packages/app/tests/hub.test.ts": TS_TEST,
+  });
+  const app = join(nested, "packages", "app");
+  const appAlias = aliasOf(app);
+  try {
+    write(nested, "packages/app/src/hub.ts", "export function greet(name: string, greeting: string): string {\n  return `${greeting} ${name}`;\n}\n");
+    write(nested, "README.md", "# Monorepo, edited outside the package\n");
+    commit(nested, "pr");
+    const report = verify(appAlias);
+    assert.equal(report.status, "FAIL");
+    assert.equal(report.enforcement, "strict", "the package's own policy judges its pull request");
+    assert.deepEqual(report.changedFiles, ["src/hub.ts"], "relative to the package, and only its files");
+    assert.deepEqual(report.tests.affectedTests, ["tests/hub.test.ts"]);
+    assert.deepEqual(locationsOf(report, "call-site-arity-mismatch"), ["src/a.ts:3", "tests/hub.test.ts:4"]);
+  } finally {
+    removeAlias(appAlias);
+    rmSync(nested, { recursive: true, force: true });
   }
 }
 

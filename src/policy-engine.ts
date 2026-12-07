@@ -179,16 +179,29 @@ function stripUncPrefix(path: string): string {
   return path;
 }
 
-/** Real path of `path`, falling back to its deepest existing ancestor (targets need not exist yet). */
+/**
+ * Real path of `path`, falling back to its deepest existing ancestor (targets need not exist
+ * yet). What does not exist is appended name by name, so it is spelled like the root it is
+ * later measured against: `realpathSync.native` answers for what exists only.
+ */
 function realpathish(path: string): string {
   try {
     return stripUncPrefix(realpathSync.native(path));
   } catch {
-    try {
-      return stripUncPrefix(join(realpathSync.native(dirname(path)), basename(path)));
-    } catch {
-      return stripUncPrefix(resolve(path));
+    const missing: string[] = [];
+    let existing = path;
+    for (let depth = 0; depth < 128; depth++) {
+      const parent = dirname(existing);
+      if (parent === existing) break;
+      missing.unshift(basename(existing));
+      existing = parent;
+      try {
+        return stripUncPrefix(join(realpathSync.native(existing), ...missing));
+      } catch {
+        // this ancestor is missing too
+      }
     }
+    return stripUncPrefix(resolve(path));
   }
 }
 

@@ -14,7 +14,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { dirname, extname, join, relative, sep } from "node:path";
+import { dirname, extname } from "node:path";
 import { SUPPORTED_SOURCE_EXTS } from "./ast-engine.js";
 import { computeBlastRadius } from "./blast-radius.js";
 import { buildAffectedTestCommand, execAndDehydrate, isTestFilePath, resolveAffectedTests } from "./dehydrator.js";
@@ -449,8 +449,18 @@ export function verifyPullRequest(rootDir: string, options: VerifyPrOptions): Pr
     const baseCommit = must(["rev-parse", "--verify", base]);
     const headCommit = must(["rev-parse", "--verify", head]);
     const headTree = must(["rev-parse", "--verify", `${head}^{tree}`]);
-    const topLevel = must(["rev-parse", "--show-toplevel"]).replace(/\\/g, "/");
-    const policyPath = relative(topLevel, join(rootDir, POLICY_FILE_NAME)).split(sep).join("/");
+    // Where the workspace sits in the repository, in git's own spelling. `--show-toplevel`
+    // prints the physical path, which is not how the caller reached the checkout when a
+    // symlink (macOS `/var`) or an 8.3 alias (GitHub's Windows runners) is in the way: the
+    // path that came out of comparing the two left the repository, no policy was found on
+    // the base branch, and the gate ran advisory.
+    const policyPath = `${must(["rev-parse", "--show-prefix"]).replace(/\\/g, "/")}${POLICY_FILE_NAME}`;
+    /** The policy at `ref`; `undefined` only when the tree there has no such file. */
+    const policyAt = (ref: string): string | undefined =>
+      // Listed first: `git show` fails alike for a file that is absent and for one it cannot read.
+      must(["ls-tree", "-z", "--name-only", ref]).split("\0").includes(POLICY_FILE_NAME)
+        ? must(["show", `${ref}:${policyPath}`])
+        : undefined;
     const dirtyWorktree = (gitOptional(rootDir, ["status", "--porcelain"]) ?? "") !== "";
 
     // Paths are relative to the workspace and scoped to it, whatever the repository layout.
@@ -458,14 +468,14 @@ export function verifyPullRequest(rootDir: string, options: VerifyPrOptions): Pr
       .split("\0").map((file) => file.trim().replace(/\\/g, "/")).filter((file) => file.length > 0);
 
     // The BASE policy judges this pull request; the head version is only compared against it.
-    const baseText = gitOptional(rootDir, ["show", `${base}:${policyPath}`]);
+    const baseText = policyAt(base);
     const state = loadPolicy(rootDir, { raw: baseText ?? "" });
     if (state.status === "invalid") {
       throw new GateConfigError(`${POLICY_FILE_NAME} on ${base} is invalid and the gate cannot judge with it: ${state.error}`);
     }
     const policy = state.policy;
     const strict = policy.enforcement === "strict";
-    const policyChange = describePolicyChange(state, gitOptional(rootDir, ["show", `${head}:${policyPath}`]));
+    const policyChange = describePolicyChange(state, policyAt(head));
 
     const findings: PrFinding[] = [];
     const add = (kind: GateRuleKind, severity: FindingSeverity, message: string, location: Location = {}, rule?: string): void => {
