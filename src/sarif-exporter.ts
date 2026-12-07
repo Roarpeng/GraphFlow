@@ -8,8 +8,9 @@
  * This module is also the single table of gate rules (id, title, level); the verifier
  * refers to kinds, the SARIF file and the PR card refer to ids.
  */
-import type { InvariantRule } from "./policy-engine.js";
-import type { PrFinding, PrVerificationReport } from "./pr-verifier.js";
+import { POLICY_FILE_NAME, type InvariantRule } from "./policy-engine.js";
+import { isTestFilePath } from "./dehydrator.js";
+import { policyFileAtHead, type PrFinding, type PrVerificationReport } from "./pr-verifier.js";
 import { PACKAGE_VERSION } from "./version.js";
 
 export type GateRuleKind =
@@ -162,6 +163,25 @@ function sarifRules(report: PrVerificationReport): SarifRule[] {
   return [...fixed, ...invariants, ...extensions];
 }
 
+/** The four edges Code Scanning requires of every region: a finding names a line, or its file as a whole. */
+function regionOf(line: number | undefined): { startLine: number; startColumn: number; endLine: number; endColumn: number } {
+  const at = line !== undefined && line > 0 ? line : 1;
+  return { startLine: at, startColumn: 1, endLine: at, endColumn: 1 };
+}
+
+/**
+ * The file a finding is about. Code Scanning refuses the whole SARIF file when one result
+ * has no location, so a finding about the repository stands on the file it concerns.
+ * `undefined` when there is no such file: the result then stays out of Code Scanning and
+ * remains in the text report, the card and the attestation.
+ */
+function fileOf(report: PrVerificationReport, finding: PrFinding): string | undefined {
+  if (finding.file) return finding.file;
+  if (finding.kind === "test-coverage-blind-spot") return report.sourceFiles.find((file) => !isTestFilePath(file));
+  if (finding.kind === "affected-tests-failed" || finding.kind === "affected-tests-not-run") return report.tests.affectedTests[0];
+  return policyFileAtHead(report) ? POLICY_FILE_NAME : undefined;
+}
+
 /** SARIF 2.1.0 log file of one verification run. Relative paths resolve against the repository root. */
 export function toSarif(report: PrVerificationReport): Record<string, unknown> {
   const rules = sarifRules(report);
@@ -170,6 +190,7 @@ export function toSarif(report: PrVerificationReport): Record<string, unknown> {
     const own = finding.rule ? rules.findIndex((rule) => rule.id === finding.rule) : -1;
     return own >= 0 ? own : RULE_ORDER.indexOf(finding.kind);
   };
+  const located = report.findings.map((finding) => ({ finding, file: fileOf(report, finding) }));
   return {
     $schema: "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
     version: "2.1.0",
@@ -192,26 +213,22 @@ export function toSarif(report: PrVerificationReport): Record<string, unknown> {
         ],
         columnKind: "utf16CodeUnits",
         originalUriBaseIds: { "%SRCROOT%": { uri: "file:///" } },
-        results: report.findings.map((finding) => ({
+        results: located.flatMap(({ finding, file }) => (file === undefined ? [] : [{
           ruleId: ruleIdOf(finding),
           ruleIndex: ruleIndexOf(finding),
           kind: SARIF_KIND[finding.severity],
           level: finding.severity,
           message: { text: finding.message },
-          ...(finding.file
-            ? {
-              locations: [
-                {
-                  physicalLocation: {
-                    artifactLocation: { uri: finding.file, uriBaseId: "%SRCROOT%" },
-                    ...(finding.line !== undefined ? { region: { startLine: finding.line } } : {}),
-                  },
-                },
-              ],
-            }
-            : {}),
+          locations: [
+            {
+              physicalLocation: {
+                artifactLocation: { uri: file, uriBaseId: "%SRCROOT%" },
+                region: regionOf(finding.line),
+              },
+            },
+          ],
           properties: { blocks: finding.blocks },
-        })),
+        }])),
         properties: {
           base: report.base,
           head: report.head,
@@ -226,6 +243,8 @@ export function toSarif(report: PrVerificationReport): Record<string, unknown> {
           invariantRules: (report.invariants?.rules.length ?? 0) as number,
           invariantViolationsIntroduced: (report.invariants?.introduced ?? 0) as number,
           extensions: (report.extensions ?? []) as string[],
+          /** Findings with no file to stand on: reported elsewhere, and said here rather than dropped in silence. */
+          resultsNotLocated: located.filter((entry) => entry.file === undefined).length,
           contentDigest: report.contentDigest,
         },
       },

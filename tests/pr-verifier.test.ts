@@ -94,6 +94,14 @@ const findingsOf = (report: PrVerificationReport, kind: RuleKind): PrVerificatio
 const locationsOf = (report: PrVerificationReport, kind: RuleKind): string[] =>
   findingsOf(report, kind).map((finding) => `${finding.file ?? ""}:${finding.line ?? 0}`);
 
+/** A report as Code Scanning reads it: one run, its results and where each of them stands. */
+const sarifOf = (report: PrVerificationReport) => toSarif(report) as {
+  runs: Array<{
+    results: Array<{ ruleId: string; locations?: Array<{ physicalLocation: { artifactLocation: { uri: string }; region: Record<string, number> } }> }>;
+    properties: Record<string, unknown>;
+  }>;
+};
+
 const HUB = "export function greet(name: string): string {\n  return `hello ${name}`;\n}\n";
 const caller = (name: string): string => `import { greet } from './hub.js';\n\nexport const ${name} = greet('${name}');\n`;
 const TS_TEST = "import assert from 'node:assert/strict';\nimport { greet } from '../src/hub.js';\n\nassert.equal(greet('x'), 'hello x');\n";
@@ -371,6 +379,13 @@ let broken: PrVerificationReport | undefined;
     assert.equal(findingsOf(report, "policy-missing")[0]?.severity, "note");
     assert.equal(findingsOf(report, "test-coverage-blind-spot").length, 0, "a test imports the changed file");
 
+    // Code Scanning refuses the whole SARIF file when one result has no location. With no
+    // policy anywhere, this note has no file to stand on: it stays in the report, and the
+    // file says how many results it left out.
+    const unlocated = sarifOf(report).runs[0]!;
+    assert.deepEqual(unlocated.results.map((result) => result.ruleId), ["GF1001", "GF1001", "GF1001"]);
+    assert.equal(unlocated.properties.resultsNotLocated, 1);
+
     // Adding a policy is a tightening, still judged by what the base branch had (nothing).
     write(root, "graphflow.policy.json", STRICT_POLICY);
     commit(root, "pr");
@@ -380,6 +395,16 @@ let broken: PrVerificationReport | undefined;
     assert.equal(tightened.policyChange.direction, "tightened");
     assert.deepEqual(tightened.policyChange.details, ["the policy file is added"]);
     assert.equal(findingsOf(tightened, "policy-changed-in-pr").length, 1);
+
+    // The file is in the pull request now, so both policy findings stand on it.
+    const located = sarifOf(tightened).runs[0]!;
+    assert.deepEqual(
+      located.results
+        .filter((result) => result.ruleId === "GF1007" || result.ruleId === "GF1008")
+        .map((result) => `${result.ruleId} ${result.locations?.[0]?.physicalLocation.artifactLocation.uri}:${result.locations?.[0]?.physicalLocation.region.startLine}`),
+      ["GF1007 graphflow.policy.json:1", "GF1008 graphflow.policy.json:1"],
+    );
+    assert.equal(located.properties.resultsNotLocated, 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -479,6 +504,15 @@ let broken: PrVerificationReport | undefined;
   const arity = run.results.filter((result) => result.ruleId === "GF1001");
   assert.deepEqual(arity.map((result) => result.locations?.[0]?.physicalLocation.region?.startLine), [3, 3, 4]);
   assert.deepEqual(arity.map((result) => result.locations?.[0]?.physicalLocation.artifactLocation.uri), ["src/a.ts", "src/b.ts", "tests/hub.test.ts"]);
+
+  // Code Scanning refused the first SARIF file of this repository's own release pull request:
+  // every result needs a location, and a region with all four of its edges.
+  for (const result of sarifOf(report).runs[0]!.results) {
+    const physical = result.locations?.[0]?.physicalLocation;
+    assert.ok(physical?.artifactLocation.uri, `${result.ruleId} names a file`);
+    assert.deepEqual(Object.keys(physical.region).sort(), ["endColumn", "endLine", "startColumn", "startLine"], `${result.ruleId} has a whole region`);
+    assert.ok(Object.values(physical.region).every((edge) => edge >= 1), `${result.ruleId} has its region inside the file`);
+  }
   assert.ok(arity.every((result) => result.level === "error" && result.kind === "fail"));
   assert.equal(run.properties["enforcement"], "strict");
   assert.equal(run.properties["testExitCode"], null);

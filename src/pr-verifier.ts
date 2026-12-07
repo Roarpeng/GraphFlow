@@ -315,6 +315,12 @@ function describePolicyChange(baseState: PolicyLoadState, headText: string | und
   return { changed: true, direction, details: moved.map((item) => `${item.detail} (${item.direction})`), headHash };
 }
 
+/** Whether the head tree holds the policy file, for a finding about the policy to stand on. */
+export function policyFileAtHead(report: PrVerificationReport): boolean {
+  if (report.policySource === "base-branch") return !report.policyChange.details.includes("the policy file is deleted");
+  return report.changedFiles.includes(POLICY_FILE_NAME);
+}
+
 // ── Arity of a changed function ───────────────────────────────────────────────────
 
 interface Arity {
