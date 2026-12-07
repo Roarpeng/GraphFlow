@@ -377,7 +377,10 @@ export function parseArity(declText: string): Arity | undefined {
   if (close < 0) return undefined;
   const list = declText.slice(open + 1, close).trim();
   if (list === "") return { total: 0, required: 0, rest: false };
-  const params = splitTopLevel(list).map((param) => param.trim());
+  const params = splitTopLevel(list)
+    .map((param) => param.trim())
+    // The trailing comma of a multi-line signature is formatting, not one more parameter.
+    .filter((param) => param.length > 0);
   let required = 0;
   let rest = false;
   let total = 0;
@@ -534,6 +537,10 @@ export function verifyPullRequest(rootDir: string, options: VerifyPrOptions): Pr
         const arity = parseArity(header);
         if (!arity || (arity.total === 0 && !arity.rest)) continue;
         for (const site of blast.callSites) {
+          // Only a call the semantic index resolved is known to reach this declaration. A name
+          // match may be a method that shares it (`stats.isFile()` beside a file's own
+          // `isFile(path)`), and its arity says nothing about this function.
+          if (site.resolution !== "proven") continue;
           if (site.snippet.includes("...")) continue; // a spread may pass any number of arguments
           const tooFew = site.argsCount < arity.required;
           const tooMany = !arity.rest && site.argsCount > arity.total;

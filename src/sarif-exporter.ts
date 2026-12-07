@@ -44,7 +44,7 @@ export const GATE_RULES: Record<GateRuleKind, GateRule> = {
   "call-site-arity-mismatch": {
     id: "GF1001",
     title: "Call site does not match the changed signature",
-    description: "A call site passes another number of arguments than the changed function declares. The caller breaks at compile time or at run time.",
+    description: "A call that the semantic index resolved to the changed function passes another number of arguments than the function declares. The caller breaks at compile time or at run time.",
     level: "error",
   },
   "blast-radius-threshold": {

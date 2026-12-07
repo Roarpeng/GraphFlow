@@ -342,8 +342,44 @@ let broken: PrVerificationReport | undefined;
   assert.deepEqual(parseArity("function h(this: Service, id: string) {"), { total: 1, required: 1, rest: false });
   assert.deepEqual(parseArity("function none() {"), { total: 0, required: 0, rest: false });
   assert.deepEqual(parseArity("function py(a, b=1, *args):"), { total: 3, required: 1, rest: true });
+  // The trailing comma of a multi-line signature is formatting, not one more parameter.
+  assert.deepEqual(parseArity("export function f(\n  a: number,\n  b: string,\n): void {"), { total: 2, required: 2, rest: false });
+  assert.deepEqual(parseArity("export function run(\n  rules: string[],\n  target: string,\n  options: { all?: boolean } = {},\n): void {"),
+    { total: 3, required: 2, rest: false });
   assert.equal(parseArity("export class Service"), undefined);
   assert.equal(parseArity("function broken(a: string"), undefined, "an unbalanced list is not guessed");
+}
+
+// ── 9b. Two false alarms the gate raised on its own release pull request ───────────
+{
+  // A signature written across lines ends with a comma; its callers are still right.
+  const comma = makeRepo("gf-pr-arity-comma-", TS_FILES, STRICT_POLICY);
+  try {
+    write(comma, "src/hub.ts", "export function greet(\n  name: string,\n  greeting?: string,\n): string {\n  return `hello ${name}`;\n}\n");
+    commit(comma, "pr");
+    const report = verify(comma);
+    assert.equal(report.blastRadius.totalCallSites, 3, "the callers were seen");
+    assert.deepEqual(locationsOf(report, "call-site-arity-mismatch"), []);
+  } finally {
+    rmSync(comma, { recursive: true, force: true });
+  }
+
+  // A method that shares the function's name is not a call of it, whatever it passes.
+  const METHOD_FILES = {
+    "src/hub.ts": HUB,
+    "src/use.ts": "import { greet } from './hub.js';\n\nconst counter = { greet: (): number => 1 };\n\nexport const a = counter.greet();\nexport const b = greet('b');\n",
+  };
+  const method = makeRepo("gf-pr-arity-method-", METHOD_FILES, STRICT_POLICY);
+  try {
+    write(method, "src/hub.ts", "export function greet(name: string, greeting: string): string {\n  return `${greeting} ${name}`;\n}\n");
+    commit(method, "pr");
+    const report = verify(method);
+    assert.equal(report.blastRadius.provenCallSites, 1, "`greet('b')` is resolved to the changed function");
+    assert.equal(report.blastRadius.heuristicCallSites, 1, "`counter.greet()` is a name match, nothing more");
+    assert.deepEqual(locationsOf(report, "call-site-arity-mismatch"), ["src/use.ts:6"]);
+  } finally {
+    rmSync(method, { recursive: true, force: true });
+  }
 }
 
 // ── 10. SARIF, card, summary and the attestation digest ───────────────────────────
