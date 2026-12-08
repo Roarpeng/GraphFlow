@@ -2,7 +2,7 @@ name: Publish to VS Code Marketplace & Open VSX
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*.*.*"]
   workflow_dispatch:
 
 permissions:
@@ -47,7 +47,7 @@ jobs:
           else
             gh release create "${TAG}" "${VSIX}" \
               --title "GraphFlow v${VERSION}" \
-              --notes "Token-First surgical engine + 21-agent installer. VSIX: graphflow-${VERSION}.vsix"
+              --notes "Deterministic change gate and cross-agent session bus on top of the Token-First surgical engine. VSIX: graphflow-${VERSION}.vsix"
           fi
 
       - name: Verify the VSIX is attached to the release
@@ -69,6 +69,21 @@ jobs:
           done
           echo "::error::${ASSET} is not attached to ${TAG}"
           exit 1
+
+      - name: Point the major tag at this release
+        # `action.yml` is used as `Roarpeng/GraphFlow@v4`, by hand and by the workflow that
+        # `graphflow init --ci` writes, so the major tag has to follow the latest release of
+        # its major. The ref is moved through the API with this workflow's own token, which
+        # starts no run: a pushed tag would start both publish workflows a second time.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          MAJOR="v$(node -p "require('./vscode-extension/package.json').version" | cut -d. -f1)"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${MAJOR}" >/dev/null 2>&1; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${MAJOR}" -f sha="${GITHUB_SHA}" -F force=true
+          else
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${MAJOR}" -f sha="${GITHUB_SHA}"
+          fi
 
   publish-marketplace:
     name: Publish to VS Code Marketplace

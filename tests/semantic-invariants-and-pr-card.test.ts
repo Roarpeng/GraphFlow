@@ -227,9 +227,25 @@ test("root action.yml exists and defines composite GraphFlow CI Gate inputs & ou
   const actionPath = join(__dirname, "..", "action.yml");
   assert.ok(existsSync(actionPath), "action.yml must exist at repository root");
   const yml = readFileSync(actionPath, "utf8");
-  for (const token of ["using: \"composite\"", "base-ref:", "run-tests:", "upload-sarif:", "comment-pr:", "verdict:", "verify-pr"]) {
+  for (const token of [
+    "using: \"composite\"",
+    "base-ref:",
+    "run-tests:",
+    "no-cache:",
+    "working-directory:",
+    "upload-sarif:",
+    "comment-pr:",
+    "verdict:",
+    "verify-pr",
+    "--out-md",
+    "GF_ACTION_PATH",
+    "upload-sarif@v4",
+  ]) {
     assert.ok(yml.includes(token), `action.yml missing expected token: ${token}`);
   }
+  assert.ok(
+    !yml.includes("./dist/cli.js"),
+    "action.yml must check $GF_ACTION_PATH/dist/cli.js instead of caller ./dist/cli.js"
+  );
 });
-
 console.log(`\nALL ${passed} SEMANTIC-INVARIANTS & PR-CARD TESTS PASSED.`);
