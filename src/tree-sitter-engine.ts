@@ -404,8 +404,15 @@ function parsePythonImports(ctx: AnalysisContext, node: TsNode): void {
 }
 
 function parseGoImports(ctx: AnalysisContext, node: TsNode): void {
-  const specs =
-    node.type === "import_spec" ? [node] : node.namedChildren.filter((child) => child.type === "import_spec");
+  // An `import_declaration` holds its `import_spec` children directly only for a block
+  // import's list; a single import (`import "fmt"`, `import alias "path"`) has no spec node
+  // at all, so both forms are read here.
+  const direct = node.namedChildren.filter((child) => child.type === "import_spec");
+  const specs = [
+    ...direct,
+    ...node.namedChildren.filter((child) => child.type === "import_spec_list")
+      .flatMap((list) => list.namedChildren.filter((child) => child.type === "import_spec")),
+  ];
   for (const spec of specs) {
     const raw = textOf(ctx, spec).trim();
     const match = raw.match(/^(?:([A-Za-z_][\w]*|\.|_)\s+)?"([^"]+)"/);
@@ -414,6 +421,13 @@ function parseGoImports(ctx: AnalysisContext, node: TsNode): void {
     const pkgShort = match[1] ?? pkgPath.split("/").filter(Boolean).pop() ?? pkgPath;
     ctx.imports.push(makeImport(ctx, spec, pkgPath, [pkgShort, "*"], spec));
   }
+  if (specs.length > 0) return;
+  const path = node.namedChildren.find((child) => /string_literal$/.test(child.type));
+  if (!path) return;
+  const pkgPath = textOf(ctx, path).trim().replace(/^["`]|["`]$/g, "");
+  const alias = node.namedChildren.find((child) => child.type === "package_identifier" || child.type === "_");
+  const pkgShort = alias ? textOf(ctx, alias) : pkgPath.split("/").filter(Boolean).pop() ?? pkgPath;
+  ctx.imports.push(makeImport(ctx, node, pkgPath, [pkgShort, "*"], node));
 }
 
 function parseRustImports(ctx: AnalysisContext, node: TsNode): void {

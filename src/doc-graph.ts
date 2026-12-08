@@ -40,6 +40,7 @@ import { graphCachePath } from "./branch-scope.js";
 import { getSemanticIndex, SEMANTIC_CONFIDENCE_MIN } from "./semantic-index.js";
 import type { getWorkspaceAstIndex } from "./slicer.js";
 import { segmentChinese, toPinyin, tokenizeEnglish } from "./tokenizer.js";
+import { PACKAGE_VERSION } from "./version.js";
 
 export const SUPPORTED_DOC_EXTS = new Set([
   ".md",
@@ -110,10 +111,36 @@ export interface KnowledgeGraphEdge {
   label?: string;
 }
 
+export type KnowledgeGraphEdgeKind = KnowledgeGraphEdge["kind"];
+
+/** The edge kinds in the order a graph emits them. */
+const EDGE_KIND_ORDER: readonly KnowledgeGraphEdgeKind[] = ["defines", "imports", "calls", "doc-links-code", "co-edit"];
+
+/** How many edges of each kind a graph left out under its edge cap. */
+export type OmittedKnowledgeGraphEdges = Partial<Record<KnowledgeGraphEdgeKind, number>>;
+
 export interface KnowledgeGraphData {
   generatedAt: string;
   nodes: KnowledgeGraphNode[];
   edges: KnowledgeGraphEdge[];
+  /**
+   * Edges that exist but are not in `edges`, counted per kind, because the edge cap was
+   * reached. Absent when the graph is complete.
+   */
+  omitted?: OmittedKnowledgeGraphEdges;
+}
+
+/** `calls=1,234 · doc-links-code=5`: what a graph left out; an empty string when it is complete. */
+export function describeOmittedEdges(omitted: OmittedKnowledgeGraphEdges | undefined): string {
+  if (!omitted) return "";
+  return EDGE_KIND_ORDER.filter((kind) => (omitted[kind] ?? 0) > 0)
+    .map((kind) => `${kind}=${omitted[kind]}`)
+    .join(" · ");
+}
+
+function isOmittedEdges(value: unknown): value is OmittedKnowledgeGraphEdges {
+  if (typeof value !== "object" || value === null) return false;
+  return Object.values(value).every((count) => typeof count === "number" && Number.isFinite(count) && count > 0);
 }
 
 function decodeXmlEntities(text: string): string {
@@ -1884,8 +1911,24 @@ export function generateCrossAgentBrief(index: ReturnType<typeof getWorkspaceAst
 // Interactive Single-File HTML Knowledge Graph Visualizer
 // ============================================================================
 
-/** Hard cap on generated edges so very large repos cannot explode the single-file HTML. */
-const MAX_KNOWLEDGE_GRAPH_EDGES = 5000;
+/**
+ * Default cap on the edges of one graph, so that very large repositories cannot explode the
+ * single-file HTML; `GRAPHFLOW_GRAPH_MAX_EDGES` raises or lowers it. Under the cap the graph
+ * keeps its doc links first and its co-edits ahead of `calls` edges, the bulk of a large
+ * repository, and reports in `omitted` what it left out.
+ */
+const DEFAULT_MAX_KNOWLEDGE_GRAPH_EDGES = 5000;
+const MAX_KNOWLEDGE_GRAPH_EDGES_ENV = "GRAPHFLOW_GRAPH_MAX_EDGES";
+
+/** The edge cap (`GRAPHFLOW_GRAPH_MAX_EDGES`, default 5,000), read per build like the doc-link cap. */
+function resolveMaxKnowledgeGraphEdges(): number {
+  const raw = process.env[MAX_KNOWLEDGE_GRAPH_EDGES_ENV];
+  if (raw !== undefined && raw.trim() !== "") {
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isFinite(parsed) && parsed >= 1) return parsed;
+  }
+  return DEFAULT_MAX_KNOWLEDGE_GRAPH_EDGES;
+}
 
 /**
  * Generic method/function names carry no type evidence on their own: `headers.get()`,
@@ -1951,11 +1994,11 @@ interface KgBuildContext {
 /**
  * On-disk graph cache. The fingerprint covers every input that can change the graph: source
  * files (path + size + mtimeMs), documentation files, tsconfig/jsconfig path aliases, the macro
- * store, doc-link feedback, and the two behaviour switches. A matching fingerprint lets `graph`
+ * store, doc-link feedback, and the three behaviour switches. A matching fingerprint lets `graph`
  * reuse the previously written HTML/JSON without re-parsing a single file.
  * `GRAPHFLOW_GRAPH_CACHE=0` disables both reads and writes.
  */
-const KNOWLEDGE_GRAPH_CACHE_VERSION = 1;
+const KNOWLEDGE_GRAPH_CACHE_VERSION = 2;
 const KNOWLEDGE_GRAPH_CACHE_REL_PATH = ".graphflow/knowledge-graph.cache.json";
 
 interface KnowledgeGraphCacheMeta {
@@ -1963,6 +2006,8 @@ interface KnowledgeGraphCacheMeta {
   fingerprint: string;
   nodeCount: number;
   edgeCount: number;
+  /** What the cached graph left out under the edge cap, so a cache hit can still say so. */
+  omitted?: OmittedKnowledgeGraphEdges;
 }
 
 function knowledgeGraphCacheEnabled(): boolean {
@@ -1986,6 +2031,7 @@ function computeKnowledgeGraphFingerprint(
   hash.update(`v${KNOWLEDGE_GRAPH_CACHE_VERSION}\n`);
   hash.update(`semantic=${process.env.GRAPHFLOW_KG_SEMANTIC ?? ""}\n`);
   hash.update(`doc-links-max=${process.env.GRAPHFLOW_DOC_LINKS_MAX ?? ""}\n`);
+  hash.update(`max-edges=${process.env[MAX_KNOWLEDGE_GRAPH_EDGES_ENV] ?? ""}\n`);
   for (const relPath of index.getFiles()) appendStatFingerprint(hash, index.rootDir, relPath);
   for (const relPath of [...docPaths].sort()) appendStatFingerprint(hash, index.rootDir, relPath);
   for (const relPath of [
@@ -2015,6 +2061,7 @@ function readKnowledgeGraphCache(cachePath: string, fingerprint: string): Knowle
       fingerprint: parsed.fingerprint,
       nodeCount: parsed.nodeCount,
       edgeCount: parsed.edgeCount,
+      ...(isOmittedEdges(parsed.omitted) ? { omitted: parsed.omitted } : {}),
     };
   } catch {
     return undefined;
@@ -2980,6 +3027,8 @@ export function buildKnowledgeGraphData(
   const edges: KnowledgeGraphEdge[] = [];
   const nodeIds = new Set<string>();
   const edgeKeys = new Set<string>();
+  const maxEdges = resolveMaxKnowledgeGraphEdges();
+  const leftOut = new Map<KnowledgeGraphEdgeKind, number>();
 
   const addNode = (node: KnowledgeGraphNode) => {
     if (nodeIds.has(node.id)) return;
@@ -2990,12 +3039,17 @@ export function buildKnowledgeGraphData(
   // Endpoint existence is checked centrally: contributions can now be replayed from cache,
   // so a stale edge may point at a node that no longer exists (e.g. an import whose target
   // file was deleted). Previously each stage did this ad hoc.
+  // Endpoints and duplicates are judged before the cap, so that `omitted` counts only edges
+  // that would otherwise be in the graph.
   const addEdge = (edge: KnowledgeGraphEdge) => {
-    if (edges.length >= MAX_KNOWLEDGE_GRAPH_EDGES) return;
     if (!nodeIds.has(edge.source) || !nodeIds.has(edge.target)) return;
     const key = `${edge.kind}\u0000${edge.source}\u0000${edge.target}`;
     if (edgeKeys.has(key)) return;
     edgeKeys.add(key);
+    if (edges.length >= maxEdges) {
+      leftOut.set(edge.kind, (leftOut.get(edge.kind) ?? 0) + 1);
+      return;
+    }
     edges.push(edge);
   };
 
@@ -3017,23 +3071,16 @@ export function buildKnowledgeGraphData(
   for (const relFile of orderedFiles) {
     for (const node of contributions.get(relFile)?.nodes ?? []) addNode(node);
   }
-  // Merge pass 2: edges, grouped by kind rather than by file. Grouping keeps the emission
-  // order identical to the original single-pass builder, so the MAX edge cap truncates the
-  // same way it always did.
-  for (const kind of ["defines", "imports", "calls"] as const) {
-    for (const relFile of orderedFiles) {
-      for (const edge of contributions.get(relFile)?.[kind] ?? []) addEdge(edge);
-    }
-  }
-
   // ── 4b. Symbol lookups used by the doc-edge stage (kept here: they mirror pass 1) ──
   const symbolsByName = plan.ctx.symbolsByName;
   const symbolsByFileAndName = plan.ctx.symbolsByFileAndName;
 
-
-  kgStage("merge 1-4");
+  kgStage("merge nodes");
 
   // ── 5. Doc nodes & Doc <-> Code edges ──
+  // Doc links are added before any code edge. They are bounded by the doc-link cap and are
+  // what the graph alone knows; a repository whose code alone reaches the edge cap used to
+  // lose every one of them.
   const docSections = scanWorkspaceDocuments(index.rootDir);
   const docLinks = buildDocCodeLinks(index, docSections);
   const docSectionText = new Map<string, string>();
@@ -3102,6 +3149,14 @@ export function buildKnowledgeGraphData(
 
   kgStage("doc-links");
 
+  // ── 6a. `defines` and `imports`, grouped by kind rather than by file ──
+  // The structure of the code comes next; `calls` take what the other kinds leave (stage 7).
+  for (const kind of ["defines", "imports"] as const) {
+    for (const relFile of orderedFiles) {
+      for (const edge of contributions.get(relFile)?.[kind] ?? []) addEdge(edge);
+    }
+  }
+
   // ── 6. Co-Edit edges & Macro nodes ──
   const store = loadMacroStore(index.rootDir);
   for (const ce of store.habits.coEdits) {
@@ -3124,16 +3179,43 @@ export function buildKnowledgeGraphData(
     });
   }
 
+  // ── 7. Call edges: what is left of the cap ──
+  // The calls of a repository large enough to reach the cap are cut at the end, in file
+  // order. Before, they crowded out every doc link and co-edit instead.
+  for (const relFile of orderedFiles) {
+    for (const edge of contributions.get(relFile)?.calls ?? []) addEdge(edge);
+  }
+  kgStage("code edges");
+
+  // Emitted in the order of the kinds, so a graph that fits the cap is the graph an earlier
+  // build produced, edge for edge. The sort is stable: a kind keeps the order it was added in.
+  const kindRank = new Map(EDGE_KIND_ORDER.map((kind, rank) => [kind, rank] as const));
+  edges.sort((a, b) => (kindRank.get(a.kind) ?? 0) - (kindRank.get(b.kind) ?? 0));
+
+  const omitted: OmittedKnowledgeGraphEdges = {};
+  for (const kind of EDGE_KIND_ORDER) {
+    const count = leftOut.get(kind);
+    if (count !== undefined) omitted[kind] = count;
+  }
+
   return {
     generatedAt: new Date().toISOString(),
     nodes,
     edges,
+    ...(leftOut.size > 0 ? { omitted } : {}),
   };
 }
 
 export function generateKnowledgeGraphHtml(
   index: ReturnType<typeof getWorkspaceAstIndex>
-): { htmlPath: string; jsonPath: string; nodeCount: number; edgeCount: number } {
+): {
+  htmlPath: string;
+  jsonPath: string;
+  nodeCount: number;
+  edgeCount: number;
+  /** Present when the edge cap left edges out; see `KnowledgeGraphData.omitted`. */
+  omitted?: OmittedKnowledgeGraphEdges;
+} {
   const outDir = join(index.rootDir, ".graphflow");
   mkdirSync(outDir, { recursive: true });
 
@@ -3156,6 +3238,7 @@ export function generateKnowledgeGraphHtml(
         jsonPath,
         nodeCount: cached.nodeCount,
         edgeCount: cached.edgeCount,
+        ...(cached.omitted ? { omitted: cached.omitted } : {}),
       };
     }
   }
@@ -3165,9 +3248,11 @@ export function generateKnowledgeGraphHtml(
   for (const edge of graph.edges) {
     edgeKindCounts.set(edge.kind, (edgeKindCounts.get(edge.kind) ?? 0) + 1);
   }
-  const edgeBreakdown = ["defines", "imports", "calls", "doc-links-code", "co-edit"]
-    .map((kind) => `${kind}=${edgeKindCounts.get(kind) ?? 0}`)
-    .join(" · ");
+  const edgeBreakdown = EDGE_KIND_ORDER.map((kind) => `${kind}=${edgeKindCounts.get(kind) ?? 0}`).join(" · ");
+  const omitted = describeOmittedEdges(graph.omitted);
+  const omissionNote = omitted
+    ? `\n    <div class="stats" id="omitted-edges">Not shown, the edge cap of ${resolveMaxKnowledgeGraphEdges()} is reached: ${omitted}. GRAPHFLOW_GRAPH_MAX_EDGES raises it.</div>`
+    : "";
 
   // Serialize once: the same string feeds the self-contained HTML and the JSON artifact, so the
   // graph is never stringified twice. No pretty-printing keeps the on-disk JSON compact.
@@ -3181,6 +3266,7 @@ export function generateKnowledgeGraphHtml(
         fingerprint,
         nodeCount: graph.nodes.length,
         edgeCount: graph.edges.length,
+        ...(graph.omitted ? { omitted: graph.omitted } : {}),
       } satisfies KnowledgeGraphCacheMeta),
       "utf8"
     );
@@ -3190,7 +3276,7 @@ export function generateKnowledgeGraphHtml(
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<title>GraphFlow 3.7.0 — Interactive Project Knowledge Graph</title>
+<title>GraphFlow ${PACKAGE_VERSION} — Interactive Project Knowledge Graph</title>
 <style>
   :root {
     --bg: #0b0f19;
@@ -3226,8 +3312,8 @@ export function generateKnowledgeGraphHtml(
 </head>
 <body>
   <div id="sidebar">
-    <h1>GraphFlow 3.7.0 Knowledge Graph</h1>
-    <div class="stats">Nodes: ${graph.nodes.length} · Edges: ${graph.edges.length} (${edgeBreakdown})</div>
+    <h1>GraphFlow ${PACKAGE_VERSION} Knowledge Graph</h1>
+    <div class="stats">Nodes: ${graph.nodes.length} · Edges: ${graph.edges.length} (${edgeBreakdown})</div>${omissionNote}
     <input id="search" type="search" placeholder="Search symbol, file, or doc (中文/EN)..." />
     <div class="legend-title">Nodes / 节点</div>
     <div class="legend">
@@ -3370,5 +3456,6 @@ tick();
     jsonPath,
     nodeCount: graph.nodes.length,
     edgeCount: graph.edges.length,
+    ...(graph.omitted ? { omitted: graph.omitted } : {}),
   };
 }

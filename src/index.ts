@@ -107,13 +107,100 @@ export {
 
 export {
   commitEditTransaction,
+  listCommittedTransactions,
   prepareEditTransaction,
   recoverEditTransactions,
+  rollbackEditTransaction,
+  undoableTransactions,
+  type CommittedTransaction,
   type ProposedWrite,
   type TransactionOutcome,
 } from "./edit-transaction.js";
 
-export { appendToolEvidence, type ToolEvidence } from "./evidence-ledger.js";
+export {
+  appendToolEvidence,
+  canonicalJson,
+  ledgerEntryHash,
+  verifyEvidenceLedger,
+  LEDGER_FILE_NAME,
+  type LedgerEntry,
+  type LedgerVerification,
+  type ToolEvidence,
+  type ToolEvidenceInput,
+} from "./evidence-ledger.js";
+
+export {
+  DEFAULT_POLICY,
+  enforcedKind,
+  evaluatePolicy,
+  loadPolicy,
+  parsePolicyText,
+  policyDigest,
+  POLICY_FILE_NAME,
+  type InvariantKind,
+  type InvariantRule,
+  type PolicyDecision,
+  type PolicyFile,
+  type PolicyLoadState,
+} from "./policy-engine.js";
+export {
+  evaluateCommandGate,
+  evaluateEditGate,
+  evaluateMacroGate,
+  evaluateNativeToolGate,
+  governanceOf,
+  type GateVerdict,
+} from "./policy-gate.js";
+export { GATE_COMMANDS, runGateCli } from "./gate-cli.js";
+export {
+  formatPrCard,
+  formatPrSummary,
+  parseArity,
+  readAttestation,
+  verifyPullRequest,
+  type PrFinding,
+  type PrInvariants,
+  type PrVerificationReport,
+  type VerifyPrOptions,
+} from "./pr-verifier.js";
+export { describeInvariant, GATE_RULES, toSarif, type GateRule, type GateRuleKind } from "./sarif-exporter.js";
+export {
+  auditRepository,
+  formatAuditHtml,
+  formatAuditMarkdown,
+  mineRuleCandidates,
+  type AuditBlindSpot,
+  type AuditOptions,
+  type AuditSymbolRisk,
+  type RepoAudit,
+  type RuleCandidate,
+  type RuleMiningOptions,
+} from "./audit-repo.js";
+// Architecture invariants (M6): the rule engine behind `policy.invariants`.
+export {
+  checkProposedWrites,
+  evaluateInvariants,
+  evaluateWorkspaceInvariants,
+  hasApplicableRule,
+  paramNames,
+  type InvariantCheck,
+  type InvariantEvaluateOptions,
+  type InvariantTarget,
+  type InvariantViolation,
+  type WorkspaceInvariantResult,
+} from "./invariants.js";
+/**
+ * The public gate extension point (M6). Registered in code only; nothing in a policy file
+ * can name an extension. @experimental until external feedback settles the interface.
+ */
+export {
+  extensionRuleId,
+  registerGateExtension,
+  registeredGateExtensions,
+  type GateExtensionContext,
+  type GateExtensionFinding,
+  type GraphFlowGateExtension,
+} from "./gate-extension.js";
 export { createReadReceipt, continueReadReceipt } from "./read-receipt.js";
 export { changedContentHash, failureFingerprint } from "./test-evidence.js";
 export { escalateReadReferences } from "./lsp-escalation.js";
@@ -333,6 +420,7 @@ export {
   SUPPORTED_DOC_EXTS,
   buildDocCodeLinks,
   buildKnowledgeGraphData,
+  describeOmittedEdges,
   docCodeLinkId,
   extractDocxText,
   extractPdfText,
@@ -352,5 +440,67 @@ export {
   type DocSection,
   type KnowledgeGraphData,
   type KnowledgeGraphEdge,
+  type KnowledgeGraphEdgeKind,
   type KnowledgeGraphNode,
+  type OmittedKnowledgeGraphEdges,
 } from "./doc-graph.js";
+
+export {
+  ACTIVE_AGENTS_FILE,
+  HANDOFF_CAPSULE_SCHEMA_VERSION,
+  SESSION_BUS_FILE,
+  SESSION_EVENTS_FILE,
+  activeAgentsFilePath,
+  autoExtractIntentFromPrompt,
+  buildHandoffCapsule,
+  clearBranchSessionState,
+  computeDeadEndFingerprint,
+  computeLiveSessionFacts,
+  consumeSessionHandoffHint,
+  detectAgentHint,
+  detectPeerAgentConflicts,
+  exportHandoffCapsule,
+  findInheritedDeadEndWarning,
+  formatHandoffCapsuleText,
+  formatPeerConflictWarning,
+  harvestTranscriptIntent,
+  hasActionableHandoffSignal,
+  importHandoffCapsule,
+  listActiveAgentLeases,
+  loadBranchSessionState,
+  recordSessionCheckpoint,
+  recordSessionDeadEnd,
+  recordSessionEdit,
+  recordSessionExec,
+  resolveEffectiveSessionId,
+  saveBranchSessionState,
+  sessionBusFilePath,
+  sessionEventsFilePath,
+  touchActiveAgentLease,
+  type ActiveAgentLease,
+  type BranchSessionState,
+  type GraphFlowHandoffCapsule,
+  type LiveChangedSymbol,
+  type LiveSessionFacts,
+  type PeerAgentConflict,
+  type SemanticImpactEdge,
+  type SemanticOverlapDetail,
+  type SessionDeadEnd,
+  type SessionDecision,
+  type SessionEventRecord,
+  type SessionTestRun,
+  type TouchedFileRecord,
+  type WokenSessionRecord,
+} from "./session-bus.js";
+
+export {
+  bootstrapRepositoryImmuneSystem,
+  immunizeRepository,
+  installGitPrePushHook,
+  verifyAntibodyCandidates,
+  type BootstrapOptions,
+  type BootstrapReport,
+  type ImmuneAntibody,
+  type ImmunizeOptions,
+  type ImmunizeReport,
+} from "./immune-system.js";

@@ -22,7 +22,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -198,8 +198,52 @@ export function isFile(filePath) {
 
 /** First `vX.Y.Z` in the first 6000 chars of the README (tagline area). */
 export function extractTaglineVersion(text) {
-  const match = /\bv(\d+\.\d+\.\d+)\b/.exec(text.slice(0, 6000));
+  const match = text.slice(0, 6000).match(/\bv(\d+\.\d+\.\d+)\b/);
   return match ? match[1] : undefined;
+}
+
+/** `version: X.Y.Z` in the frontmatter of a SKILL.md. */
+export function extractSkillFrontmatterVersion(text) {
+  if (!text.startsWith("---")) return undefined;
+  const end = text.indexOf("\n---", 3);
+  const frontmatter = end >= 0 ? text.slice(3, end) : "";
+  const match = frontmatter.match(/^version:[ \t]*["']?([^"'\s]+)["']?[ \t]*$/m);
+  return match ? match[1] : undefined;
+}
+
+const PRODUCT_VERSION_IN_OUTPUT = /\bGraphFlow v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?\b/;
+
+/**
+ * A product version written into what `src/` outputs — a page title, a banner — is right on
+ * the day it is typed and wrong at the next release; output reads `PACKAGE_VERSION` instead.
+ * Comment lines are not output: a file header names the release a module was written for, as
+ * the headers always have.
+ */
+export function findHardcodedVersions(rootDir) {
+  const found = [];
+  let names;
+  try {
+    names = readdirSync(join(rootDir, "src"));
+  } catch {
+    return found;
+  }
+  for (const name of names.sort()) {
+    if (!/\.[cm]?[jt]s$/.test(name)) continue;
+    const source = readTextFile(join(rootDir, "src", name));
+    if (!source.ok) continue;
+    source.value.split("\n").forEach((line, index) => {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("*") || trimmed.startsWith("/")) return;
+      const written = trimmed.match(PRODUCT_VERSION_IN_OUTPUT);
+      if (written) {
+        found.push({
+          source: `src/${name}:${index + 1} (a version written into the output; read PACKAGE_VERSION instead)`,
+          version: written[0].match(/\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?/)[0],
+        });
+      }
+    });
+  }
+  return found;
 }
 
 /** Collect `{ source, version }` facts from every release-versioned location. */
@@ -214,17 +258,19 @@ export function collectVersionFacts(rootDir) {
     errors.push("package.json: missing or unreadable");
   }
 
-  const lock = readJsonFile(join(rootDir, "package-lock.json"));
-  if (lock.ok && lock.value && typeof lock.value === "object") {
-    facts.push({ source: "package-lock.json", version: lock.value.version });
-    const lockRoot = lock.value.packages && lock.value.packages[""];
-    if (lockRoot && typeof lockRoot === "object") {
-      facts.push({ source: 'package-lock.json packages[""]', version: lockRoot.version });
+  for (const file of ["package-lock.json", "packages/graphflow-dsh/package-lock.json"]) {
+    const lock = readJsonFile(join(rootDir, file));
+    if (lock.ok && lock.value && typeof lock.value === "object") {
+      facts.push({ source: file, version: lock.value.version });
+      const lockRoot = lock.value.packages && lock.value.packages[""];
+      if (lockRoot && typeof lockRoot === "object") {
+        facts.push({ source: `${file} packages[""]`, version: lockRoot.version });
+      } else {
+        errors.push(`${file}: missing packages[""] entry`);
+      }
     } else {
-      errors.push('package-lock.json: missing packages[""] entry');
+      errors.push(`${file}: missing or unreadable`);
     }
-  } else {
-    errors.push("package-lock.json: missing or unreadable");
   }
 
   const extensionPkg = readJsonFile(join(rootDir, "vscode-extension", "package.json"));
@@ -237,6 +283,7 @@ export function collectVersionFacts(rootDir) {
   for (const [source, file] of [
     ["README.md tagline", "README.md"],
     ["README.zh.md tagline", "README.zh.md"],
+    ["vscode-extension/README.md tagline", "vscode-extension/README.md"],
   ]) {
     const text = readTextFile(join(rootDir, file));
     if (!text.ok) {
@@ -250,6 +297,37 @@ export function collectVersionFacts(rootDir) {
     }
     facts.push({ source, version });
   }
+
+  for (const [source, file] of [
+    ["packages/graphflow-dsh/package.json", "packages/graphflow-dsh/package.json"],
+    ["skills/graphflow/_skillhub_meta.json", "skills/graphflow/_skillhub_meta.json"],
+  ]) {
+    const json = readJsonFile(join(rootDir, file));
+    if (json.ok && json.value && typeof json.value === "object") {
+      facts.push({ source, version: json.value.version });
+    } else {
+      errors.push(`${file}: missing or unreadable`);
+    }
+  }
+
+  for (const [source, file] of [
+    ["skills/graphflow/SKILL.md frontmatter", "skills/graphflow/SKILL.md"],
+    ["packages/graphflow-dsh/skills/graphflow/SKILL.md frontmatter", "packages/graphflow-dsh/skills/graphflow/SKILL.md"],
+  ]) {
+    const text = readTextFile(join(rootDir, file));
+    if (!text.ok) {
+      errors.push(`${file}: missing or unreadable`);
+      continue;
+    }
+    const version = extractSkillFrontmatterVersion(text.value);
+    if (!version) {
+      errors.push(`${file}: no version in its frontmatter`);
+      continue;
+    }
+    facts.push({ source, version });
+  }
+
+  for (const fact of findHardcodedVersions(rootDir)) facts.push(fact);
 
   return { facts, errors };
 }
@@ -278,6 +356,62 @@ export function checkVersionConsistency(rootDir) {
   );
 }
 
+/** Relative link targets of a Markdown file: `](path)` that is neither a URL nor an anchor. */
+export function extractRelativeLinks(text) {
+  const targets = [];
+  for (const match of text.matchAll(/\]\(([^)\s]+)\)/g)) {
+    const target = match[1];
+    if (target.startsWith("#") || /^[a-z][a-z0-9+.-]*:/i.test(target)) continue;
+    targets.push(target.split("#")[0]);
+  }
+  return targets;
+}
+
+/** Documents whose relative links must resolve to a file of this repository. */
+export const LINKED_DOCUMENTS = [
+  "README.md",
+  "README.zh.md",
+  "VSIX-INSTALL.md",
+  "vscode-extension/README.md",
+  "skills/graphflow/SKILL.md",
+];
+
+function pathExists(filePath) {
+  try {
+    statSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A link to a document that was removed fails quietly in a rendered README: the text stays
+ * and the reader gets nothing. It used to be found only by someone clicking on it.
+ */
+export function checkDocumentLinks(rootDir) {
+  const broken = [];
+  let checked = 0;
+  for (const file of LINKED_DOCUMENTS) {
+    const document = readTextFile(join(rootDir, file));
+    // A missing document is reported by required-files when it is one, and is otherwise optional.
+    if (!document.ok) continue;
+    for (const target of extractRelativeLinks(document.value)) {
+      let decoded = target;
+      try {
+        decoded = decodeURI(target);
+      } catch {
+        // A malformed escape: the path is checked as written.
+      }
+      checked += 1;
+      if (!pathExists(resolve(rootDir, dirname(file), decoded))) broken.push(`${file} -> ${target}`);
+    }
+  }
+  return broken.length === 0
+    ? pass("document-links", `${checked} relative links resolve`)
+    : fail("document-links", `links to files that do not exist: ${broken.join("; ")}`);
+}
+
 export function checkRequiredFiles(rootDir) {
   const missing = REQUIRED_FILES.filter((relPath) => !isFile(join(rootDir, relPath)));
   if (missing.length > 0) {
@@ -286,6 +420,68 @@ export function checkRequiredFiles(rootDir) {
     return fail("required-files", `missing: ${missing.join(", ")}${hint}`);
   }
   return pass("required-files", `${REQUIRED_FILES.length} required files present`);
+}
+
+/** Minimal string-aware JSONC comment stripper for the policy file (mirrors `stripJsonComments`). */
+function stripJsonComments(text) {
+  let out = "";
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      out += ch;
+      if (ch === "\\") {
+        out += text[i + 1] ?? "";
+        i += 1;
+      } else if (ch === quote) {
+        quote = "";
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+    } else if (ch === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i += 1;
+      out += "\n";
+    } else if (ch === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      i += 1;
+      out += " ";
+    } else {
+      out += ch;
+    }
+  }
+  return out.replace(/,(\s*[}\]])/g, "$1");
+}
+
+/**
+ * The repository policy must be valid and must reach git: `.graphflow/` is self-ignored
+ * in every workspace, so a policy stored there would silently never ship (ADR-006).
+ * `requireTracked` (extended mode) also fails while the file is not committed yet.
+ */
+export function checkRepositoryPolicy(rootDir, options = {}) {
+  const name = "repository-policy";
+  const filePath = join(rootDir, "graphflow.policy.json");
+  if (!isFile(filePath)) return pass(name, "no graphflow.policy.json (engine runs on advisory defaults)");
+  const text = readTextFile(filePath);
+  if (!text.ok) return fail(name, "graphflow.policy.json: unreadable");
+  try {
+    const parsed = JSON.parse(stripJsonComments(text.value));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("top level must be a JSON object");
+  } catch (error) {
+    return fail(name, `graphflow.policy.json: not valid JSONC (${error.message})`);
+  }
+  const insideGit = runSpawn("git", ["rev-parse", "--is-inside-work-tree"], { cwd: rootDir, encoding: "utf8" });
+  if (insideGit.status !== 0) return pass(name, "valid JSONC (not a git work tree: tracking not checked)");
+  const ignored = runSpawn("git", ["check-ignore", "-q", "--", "graphflow.policy.json"], { cwd: rootDir });
+  if (ignored.status === 0) {
+    return fail(name, "graphflow.policy.json is ignored by .gitignore and will never be committed; move it out of the ignored path");
+  }
+  const tracked = runSpawn("git", ["ls-files", "--error-unmatch", "--", "graphflow.policy.json"], { cwd: rootDir, encoding: "utf8" });
+  if (tracked.status !== 0 && options.requireTracked === true) {
+    return fail(name, "graphflow.policy.json is not tracked by git; commit it before releasing");
+  }
+  return pass(name, `valid JSONC${tracked.status === 0 ? ", tracked" : " (not tracked yet)"}`);
 }
 
 export function checkMcpConfig(rootDir) {
@@ -553,10 +749,12 @@ export function runPreflight(options = {}) {
 
   checks.push(checkVersionConsistency(rootDir));
   checks.push(checkRequiredFiles(rootDir));
+  checks.push(checkDocumentLinks(rootDir));
   checks.push(checkMcpConfig(rootDir));
   checks.push(...checkWorkflows(rootDir));
   checks.push(checkSkillFrontmatter(rootDir));
   checks.push(checkPackageMetadata(rootDir));
+  checks.push(checkRepositoryPolicy(rootDir, { requireTracked: options.withPackage === true }));
 
   if (options.withTests) checks.push(checkNpmTest(rootDir));
   if (options.withPackage) {

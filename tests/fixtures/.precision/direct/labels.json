@@ -1,0 +1,12 @@
+{
+  "name": "direct",
+  "purpose": "Every way a plain function is really called: in its own file, through an import, through a barrel re-export, and from a test. None may be missed.",
+  "targets": [
+    {
+      "file": "src/hub.ts",
+      "symbol": "greet",
+      "callers": ["src/hub.ts:6", "src/named.ts:3", "src/via-barrel.ts:4", "tests/hub.test.ts:4"]
+    }
+  ],
+  "routing": [{ "changed": ["src/hub.ts"], "affected": ["tests/hub.test.ts"] }]
+}

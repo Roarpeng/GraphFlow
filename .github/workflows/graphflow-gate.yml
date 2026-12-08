@@ -1,0 +1,78 @@
+name: GraphFlow Deterministic PR Gate
+
+# The trust anchor of the change gate (ADR-003): `verify-pr` rebuilds the blast radius, the
+# affected tests and the verdict from the diff and judges them with the BASE-branch policy,
+# so a pull request cannot loosen the gate it is measured by. Nothing leaves the runner.
+#
+# While the repository policy is advisory this job reports and never blocks a pull request
+# (exit 0). Exit 2 means the gate could not run (base ref, diff or policy unreadable), and
+# that does fail the job on purpose: a check that cannot verify must not look green.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Base branch to verify against (pull_request events use the PR's base branch)
+        type: string
+        default: main
+
+permissions:
+  contents: read
+  security-events: write # upload the SARIF log to Code Scanning
+
+concurrency:
+  group: graphflow-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  verify-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # verify-pr needs the full base...head history
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - run: npm ci
+      - run: npm run build
+
+      - name: Run GraphFlow Deterministic Gate (Zero Code Egress)
+        # The base ref reaches the script through the environment, never through its text.
+        env:
+          BASE_REF: ${{ github.base_ref || inputs.base || 'main' }}
+        run: |
+          node dist/cli.js verify-pr \
+            --base "origin/$BASE_REF" \
+            --head HEAD \
+            --run-tests \
+            --no-cache \
+            --out-md .graphflow/pr-card.md \
+            --out-sarif .graphflow/gate.sarif \
+            --out-json .graphflow/attestation.json
+
+      - name: PR verification card
+        if: always()
+        run: |
+          if [ -f .graphflow/pr-card.md ]; then cat .graphflow/pr-card.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always() && hashFiles('.graphflow/gate.sarif') != ''
+        # Code Scanning can be unavailable (a restricted token, a repository without it). The
+        # report is not the verdict, so it must not be able to fail the gate.
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: .graphflow/gate.sarif
+
+      - name: Archive attestation artifact
+        if: always() && hashFiles('.graphflow/attestation.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: graphflow-pr-attestation
+          path: .graphflow/attestation.json

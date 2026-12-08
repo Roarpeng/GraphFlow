@@ -15,9 +15,12 @@ wasm/
 generated-images/
 graphflow-journey/
 packages/efficiency-agent/
-benchmarks/
+# Benchmark runs are local; the precision report is a tracked, reproducible artifact (ADR-004).
+benchmarks/*
+!benchmarks/precision.md
 graphflow.config.json
 *.tgz
 *.vsix
 *.zip
 .mimosa/
+.video_agent/

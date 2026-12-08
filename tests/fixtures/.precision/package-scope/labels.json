@@ -1,0 +1,5 @@
+{
+  "name": "package-scope",
+  "purpose": "Known false-positive class: a non-method call in the same package that a local closure answers. other.go:5 does not call helper.go#helper and may only ever be a heuristic match; third.go:4 does and must be found.",
+  "targets": [{ "file": "go/p/helper.go", "symbol": "helper", "callers": ["go/p/third.go:4"] }]
+}

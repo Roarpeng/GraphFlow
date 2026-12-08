@@ -42,6 +42,17 @@ import {
 } from "./macro-engine.js";
 import { executeSurgicalRead, getWorkspaceAstIndex } from "./slicer.js";
 import { autoLogExecutedCommand } from "./task-reflector.js";
+import { evaluateNativeToolGate, evaluatePostEditGate } from "./policy-gate.js";
+import {
+  autoExtractIntentFromPrompt,
+  consumeSessionHandoffHint,
+  detectPeerAgentConflicts,
+  findInheritedDeadEndWarning,
+  formatPeerConflictWarning,
+  recordSessionEdit,
+  recordSessionExec,
+  resolveEffectiveSessionId,
+} from "./session-bus.js";
 
 export interface HostToolUsePayload {
   hook_event_name?: "PreToolUse" | "PostToolUse" | "preToolUse" | "postToolUse";
@@ -95,7 +106,8 @@ export interface PreToolInterceptOptions {
 
 export interface PreToolInterceptResult {
   intercepted: boolean;
-  action: "allow" | "fold-skeleton" | "session-dedup-hit" | "suggest-affected-tests";
+  /** `policy-*`: the repository policy spoke before the host ran the tool (v5). */
+  action: "allow" | "policy-deny" | "policy-warn" | "peer-conflict-warn" | "dead-end-warn" | "fold-skeleton" | "session-dedup-hit" | "suggest-affected-tests";
   reason?: string;
   replacementContent?: string;
   rawLines?: number;
@@ -109,7 +121,9 @@ export interface PreToolInterceptResult {
 
 export interface PostToolInterceptResult {
   intercepted: boolean;
-  action: "noop" | "dehydrate-bash" | "post-edit-guard";
+  /** `policy-*`: the repository policy spoke after the tool ran (v5). */
+  action: "noop" | "dehydrate-bash" | "post-edit-guard" | "policy-deny" | "policy-warn";
+  reason?: string;
   dehydratedText?: string;
   rawEstimatedTokens?: number;
   dehydratedTokens?: number;
@@ -138,6 +152,78 @@ export function interceptPreToolUse(
   const maxRawLines = options.maxRawLines ?? 250;
   const toolName = (payload.tool_name || "").trim();
   const input = payload.tool_input ?? {};
+
+  // 0. Repository policy gate (v5): runs before every native tool call, so a denied
+  //    command or a protected-path write is refused before the host executes it. The
+  //    verdict travels in the per-call protocol message, never in the conversation prefix.
+  const policy = evaluateNativeToolGate(rootDir, {
+    toolName,
+    input,
+    sessionId: options.sessionId ?? payload.session_id ?? "host-hook",
+  });
+  if (policy?.action === "deny") {
+    return {
+      intercepted: true,
+      action: "policy-deny",
+      reason: policy.reason,
+      hookProtocolOutput: {
+        decision: "block",
+        reason: policy.reason,
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason: policy.reason,
+        },
+      },
+    };
+  }
+  if (policy) {
+    return {
+      intercepted: true,
+      action: "policy-warn",
+      reason: policy.reason,
+      hookProtocolOutput: {
+        decision: "allow",
+        additionalContext: policy.reason,
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "allow",
+          additionalContext: policy.reason,
+        },
+      },
+    };
+  }
+
+  // 0.5 Multi-agent / multi-worktree overlap warning before native Edit / Write
+  if (/^(Edit|Write|MultiEdit|Replace|write_to_file)$/i.test(toolName)) {
+    const rawFile =
+      (typeof input.file_path === "string" && input.file_path) ||
+      (typeof input.path === "string" && input.path) ||
+      (typeof input.TargetFile === "string" && input.TargetFile) ||
+      "";
+    if (rawFile) {
+      const relPath = normalizeRelPath(rootDir, rawFile);
+      const effSessionId = options.sessionId ?? payload.session_id ?? "host-hook";
+      const conflicts = detectPeerAgentConflicts(rootDir, effSessionId, [relPath]);
+      if (conflicts.length > 0) {
+        const note = formatPeerConflictWarning(conflicts);
+        return {
+          intercepted: true,
+          action: "peer-conflict-warn",
+          reason: note,
+          hookProtocolOutput: {
+            decision: "allow",
+            additionalContext: note,
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: "allow",
+              additionalContext: note,
+            },
+          },
+        };
+      }
+    }
+  }
 
   // 1. Intercept native Read / View / read_file on large source files without bounded line range
   if (/^(Read|View|read_file|view_file)$/i.test(toolName)) {
@@ -263,9 +349,34 @@ export function interceptPreToolUse(
     };
   }
 
-  // 2. Intercept blind full test suite runs in Bash when Diff-to-Test knows the exact affected tests
+  // 2. Intercept blind full test suite runs or repeated cross-agent dead-ends in Bash
   if (/^(Bash|RunCommand|execute_command)$/i.test(toolName)) {
     const cmd = typeof input.command === "string" ? input.command.trim() : "";
+    if (cmd) {
+      const effSessionId = options.sessionId ?? payload.session_id ?? "host-hook";
+      const deadEnd = findInheritedDeadEndWarning(rootDir, cmd, effSessionId);
+      if (deadEnd) {
+        const firstLine = deadEnd.errorSnippet.split(/\r?\n/)[0] ?? "";
+        const note =
+          `[GraphFlow Cross-Agent Dead-End Warning] '${cmd}' already failed ${deadEnd.attempts}x ` +
+          `(last by ${deadEnd.lastAgentId}) with no edits since: ${firstLine.slice(0, 140)}. ` +
+          `Inspect the root cause or edit the target file before re-running.`;
+        return {
+          intercepted: true,
+          action: "dead-end-warn",
+          reason: note,
+          hookProtocolOutput: {
+            decision: "allow",
+            additionalContext: note,
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: "allow",
+              additionalContext: note,
+            },
+          },
+        };
+      }
+    }
     const isFullSuiteCmd =
       /^(npm\s+test|npx\s+vitest(\s+run)?|vitest(\s+run)?|pytest|go\s+test\s+\.\/\.\.\.|cargo\s+test|dotnet\s+test)\s*$/i.test(
         cmd
@@ -371,6 +482,15 @@ export function interceptPostToolUse(
       tokensSaved,
     });
 
+    recordSessionExec(rootDir, {
+      sessionId,
+      source: "native-hook",
+      command,
+      exitCode,
+      outputSummary: dehydrated.text,
+      errorOutput: stderr || stdout,
+    });
+
     const cb = recordTestAndCheckCircuitBreaker(rootDir, sessionId, command, exitCode === 0);
     const finalDehydratedText = cb.tripped && cb.rescuePacket
       ? `${dehydrated.text}\n\n${cb.rescuePacket}`
@@ -408,9 +528,46 @@ export function interceptPostToolUse(
     }
 
     const relPath = normalizeRelPath(rootDir, rawFile);
+    // v5 edit-path breaker: the judgement `gf_edit` gets before it writes. Evaluated before
+    // the file is marked, so only a file this session had already edited can trip it.
+    const stop = evaluatePostEditGate(rootDir, { file: relPath, sessionId });
     const index = getWorkspaceAstIndex(rootDir);
     index.invalidateFile(relPath);
     markSessionFilesEdited(rootDir, sessionId, [relPath]);
+    try {
+      const editedData = index.getFileAnalysis(relPath);
+      const editedSymbols = editedData?.ast.symbols.filter((s) => s.exported).slice(0, 5).map((s) => s.name);
+      recordSessionEdit(rootDir, {
+        sessionId,
+        source: "native-hook",
+        files: [relPath],
+        ...(editedSymbols && editedSymbols.length > 0 ? { symbols: editedSymbols } : {}),
+        summary: `native ${toolName} on ${relPath}`,
+      });
+    } catch {
+      // Never block post-edit hook on session bus write errors
+    }
+    // The change is already on disk; the verdict can only stop the next one.
+    if (stop && stop.kind !== "allow") {
+      const deny = stop.kind === "block";
+      const reason = deny ? stop.message : `[GraphFlow Policy WARN ${stop.decision.ruleId}] ${stop.note}`;
+      return {
+        intercepted: true,
+        action: deny ? "policy-deny" : "policy-warn",
+        reason,
+        hookProtocolOutput: deny
+          ? {
+              decision: "block",
+              reason,
+              hookSpecificOutput: { hookEventName: "PostToolUse", decision: "block", reason },
+            }
+          : {
+              decision: "allow",
+              additionalContext: reason,
+              hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: reason },
+            },
+      };
+    }
     const fileData = index.getFileAnalysis(relPath);
     const syntaxErrors =
       fileData?.ast.syntaxErrors.map((e) => ({ line: e.line, message: e.message })) ?? [];
@@ -526,14 +683,46 @@ export function interceptUserPromptSubmit(
       )
     );
 
-    // 5. No command-pipeline trigger matched -> nothing to reflex.
-    if (matched.length === 0) return { action: "allow" };
+    // 5. Cross-Agent Session Bus first-turn auto-wakeup (ADR-002: tail hint only, once per session/rev)
+    const resolvedSession = resolveEffectiveSessionId(payload as unknown as Record<string, unknown>, {
+      ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+    });
+    const handoff = consumeSessionHandoffHint(options.rootDir, {
+      sessionId: resolvedSession.sessionId,
+      agentId: resolvedSession.agentId,
+      payload: payload as unknown as Record<string, unknown>,
+    });
+    // Zero-manual intent & constraint capture (runs AFTER wakeup check so a brand-new clean
+    // repo does not self-wake on turn 1, while subsequent agents immediately inherit goal/constraints!)
+    if (process.env.GRAPHFLOW_SESSION_HANDOFF !== "0" && !resolvedSession.isFallback) {
+      try {
+        autoExtractIntentFromPrompt(options.rootDir, rawPrompt, {
+          sessionId: resolvedSession.sessionId,
+          agentId: resolvedSession.agentId,
+        });
+      } catch {
+        // non-fatal
+      }
+    }
 
-    const best = pickMostUsedMacro(matched);
+    const hints: string[] = [];
+    let macroId: string | undefined;
+    if (matched.length > 0) {
+      const best = pickMostUsedMacro(matched);
+      macroId = best.id;
+      hints.push(
+        `[GraphFlow Prompt Reflex] Macro '${best.id}' (${best.state ?? "discovered"}) requires explicit execution via gf_macro(action="run", id="${best.id}").`
+      );
+    }
+    if (handoff.hint) {
+      hints.push(handoff.hint);
+    }
+
+    if (hints.length === 0) return { action: "allow" };
     return {
       action: "hint",
-      macroId: best.id,
-      hint: `[GraphFlow Prompt Reflex] Macro '${best.id}' (${best.state ?? "discovered"}) requires explicit execution via gf_macro(action="run", id="${best.id}").`,
+      ...(macroId ? { macroId } : {}),
+      hint: hints.join("\n\n"),
     };
   } catch {
     return { action: "allow" };

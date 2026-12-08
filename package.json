@@ -1,6 +1,6 @@
 {
   "name": "@roarpeng/graphflow",
-  "version": "3.9.2",
+  "version": "4.0.0",
   "publishConfig": {
     "access": "public"
   },
@@ -11,13 +11,14 @@
     "mcp.json",
     "README.md",
     "LICENSE",
+    "NOTICE",
     "README.zh.md",
     "VSIX-INSTALL.md"
   ],
   "engines": {
     "node": ">=18"
   },
-  "description": "Token-First Surgical Code Engine for AI Coding Agents (true AST for TS/JS via @babel/parser and for Python/Go/Rust/C/C++/C# via optional tree-sitter grammars, receiver-aware Blast-Radius Guard, Output Dehydrator, Habit & Git Co-Change Macros)",
+  "description": "Deterministic change gate and verifiable evidence ledger for AI coding agents on 22 hosts, zero code egress: repository policy, hash-chained ledger, CI PR verification, surgical AST read/edit, receiver-aware blast radius",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {

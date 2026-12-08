@@ -1,0 +1,70 @@
+name: Action smoke
+
+# `action.yml` is the change gate packaged for other repositories, where it is used as
+# `Roarpeng/GraphFlow@v4`. The repository's own gate (graphflow-gate.yml) runs the CLI
+# directly, so this is the only run that executes the composite action itself: from the
+# local checkout, the way a caller's checkout uses the published tag. Without this the
+# action had never run anywhere before it was released.
+
+on:
+  pull_request:
+    paths:
+      - action.yml
+      - .github/workflows/action-smoke.yml
+      - src/gate-cli.ts
+      - src/pr-verifier.ts
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  run-action:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the action's default base is the pull request's base branch
+
+      - uses: ./.
+        id: gate
+        with:
+          comment-pr: "false"
+
+      # A verdict other than PASS has already failed the job inside the action (its last
+      # step exits with the gate's exit code), so this checks the outputs and artifacts
+      # that a caller relies on.
+      - name: Verify action outputs and artifacts
+        env:
+          VERDICT: ${{ steps.gate.outputs.verdict }}
+          BLAST_RADIUS: ${{ steps.gate.outputs.blast-radius }}
+          INVARIANT_VIOLATIONS: ${{ steps.gate.outputs.invariant-violations }}
+          SARIF_FILE: ${{ steps.gate.outputs.sarif-file }}
+          ATTESTATION_FILE: ${{ steps.gate.outputs.attestation-file }}
+        run: |
+          echo "verdict=${VERDICT} blast-radius=${BLAST_RADIUS} invariant-violations=${INVARIANT_VIOLATIONS}"
+          if [ "${VERDICT}" != "PASS" ]; then
+            echo "::error::expected verdict PASS, got '${VERDICT}'"
+            exit 1
+          fi
+          if ! [[ "${BLAST_RADIUS}" =~ ^[0-9]+$ && "${INVARIANT_VIOLATIONS}" =~ ^[0-9]+$ ]]; then
+            echo "::error::blast-radius and invariant-violations must be numbers"
+            exit 1
+          fi
+          if [ -e graphflow-pr-card.md ]; then
+            echo "::error::temporary PR card leaked into workspace root"
+            exit 1
+          fi
+          node -e '
+            const fs = require("fs");
+            const sarif = JSON.parse(fs.readFileSync(process.env.SARIF_FILE, "utf8"));
+            if (sarif.version !== "2.1.0" || !Array.isArray(sarif.runs) || sarif.runs.length === 0) {
+              throw new Error("invalid SARIF output");
+            }
+            const att = JSON.parse(fs.readFileSync(process.env.ATTESTATION_FILE, "utf8"));
+            if (att.status !== "PASS") {
+              throw new Error("unexpected attestation status: " + att.status);
+            }
+            console.log("PASS: SARIF 2.1.0 and attestation verified.");
+          '

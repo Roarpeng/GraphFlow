@@ -1,0 +1,5 @@
+{
+  "name": "local-shadow",
+  "purpose": "Known false-positive class: a parameter, a local closure or a callback parameter named like an imported function shadows it. Lines 4, 9 and 13 never call src/hub.ts#greet and may only ever be heuristic matches; line 17 does and must stay proven.",
+  "targets": [{ "file": "src/hub.ts", "symbol": "greet", "callers": ["src/shadow.ts:17"] }]
+}

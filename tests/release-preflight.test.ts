@@ -3,8 +3,8 @@
  *
  * Two layers:
  *  1. Pure helper unit tests against mkdtemp() fixture repos (version
- *     consistency, required files, workflow contracts, skill frontmatter,
- *     package metadata, npm-pack entry validation, argv parsing).
+ *     consistency, required files, document links, workflow contracts, skill
+ *     frontmatter, package metadata, npm-pack entry validation, argv parsing).
  *  2. A real integration run of the script against this repository in
  *     `--fast --json` mode (static checks only — no npm test/build/publish).
  *
@@ -166,9 +166,23 @@ function baseFixtureFiles(): Record<string, string> {
       null,
       2
     )}\n`,
+    "vscode-extension/README.md": `# GraphFlow (v${version})\n`,
+    "packages/graphflow-dsh/package.json": `${JSON.stringify(
+      { name: "@roarpeng/graphflow-dsh", version },
+      null,
+      2
+    )}\n`,
+    "packages/graphflow-dsh/package-lock.json": `${JSON.stringify(
+      { name: "@roarpeng/graphflow-dsh", version, lockfileVersion: 3, packages: { "": { name: "@roarpeng/graphflow-dsh", version } } },
+      null,
+      2
+    )}\n`,
+    "packages/graphflow-dsh/skills/graphflow/SKILL.md":
+      `---\nname: graphflow\nversion: ${version}\ndescription: Token-First Surgical Code Engine\n---\n`,
+    "skills/graphflow/_skillhub_meta.json": `${JSON.stringify({ name: "graphflow", version }, null, 2)}\n`,
     "README.md": `# GraphFlow\n\n> **The Token-First Surgical Code Engine for AI Coding Agents (v${version})**\n`,
     "README.zh.md": `# GraphFlow\n\n> **面向 AI 编程 Agent 的省 Token 外科手术级代码引擎（v${version}）**\n`,
-    "skills/graphflow/SKILL.md": "---\nname: graphflow\ndescription: Token-First Surgical Code Engine\n---\n\n# GraphFlow\n",
+    "skills/graphflow/SKILL.md": `---\nname: graphflow\nversion: ${version}\ndescription: Token-First Surgical Code Engine\n---\n\n# GraphFlow\n`,
     "mcp.json": `${JSON.stringify(
       {
         mcpServers: {
@@ -216,12 +230,12 @@ function checkByName(checks: Array<{ name: string; ok: boolean; detail?: string 
 }
 
 function testVersionConsistency(): void {
-  check("version consistency passes when all 6 sources agree", () => {
+  check("version consistency passes when all 13 sources agree", () => {
     const root = makeFixture();
     const result = preflight.checkVersionConsistency(root);
     assertEqual(result.ok, true, `expected ok, got ${result.detail}`);
     assert(result.detail?.includes("9.9.9"), `detail should name the version: ${result.detail}`);
-    assertEqual(preflight.collectVersionFacts(root).facts.length, 6, "fact count");
+    assertEqual(preflight.collectVersionFacts(root).facts.length, 13, "fact count");
   });
 
   check("version consistency fails on a README tagline mismatch with clear diffs", () => {
@@ -244,11 +258,83 @@ function testVersionConsistency(): void {
     assert(result.detail?.includes("vscode-extension/package.json=8.8.8"), `detail: ${result.detail}`);
   });
 
+  check("version consistency fails on a stale VSIX README title", () => {
+    const root = makeFixture({ "vscode-extension/README.md": "# GraphFlow (v3.7.0)\n" });
+    const result = preflight.checkVersionConsistency(root);
+    assertEqual(result.ok, false, "a title left at an old release must fail");
+    assert(result.detail?.includes("vscode-extension/README.md tagline=3.7.0"), `detail: ${result.detail}`);
+  });
+
+  check("version consistency fails on a bundled skill left at another release", () => {
+    const root = makeFixture({
+      "packages/graphflow-dsh/skills/graphflow/SKILL.md":
+        "---\nname: graphflow\nversion: 8.8.8\ndescription: bundle\n---\n",
+    });
+    const result = preflight.checkVersionConsistency(root);
+    assertEqual(result.ok, false, "a skill at another release must fail");
+    assert(
+      result.detail?.includes("packages/graphflow-dsh/skills/graphflow/SKILL.md frontmatter=8.8.8"),
+      `detail: ${result.detail}`
+    );
+  });
+
+  check("version consistency fails on a product version written into the output", () => {
+    // The knowledge-graph page title said 3.7.0 for two releases; nothing compared it.
+    const root = makeFixture();
+    writeFixtureFile(
+      root,
+      "src/doc-graph.ts",
+      [
+        " * GraphFlow 3.7.0 — a file header names the release a module was written for",
+        "const title = `<title>GraphFlow 3.7.0 Knowledge Graph</title>`;",
+        "const right = `<title>GraphFlow ${PACKAGE_VERSION} Knowledge Graph</title>`;",
+        "",
+      ].join("\n")
+    );
+    const found = preflight.findHardcodedVersions(root);
+    assertEqual(found.length, 1, `only a version in the output counts: ${JSON.stringify(found)}`);
+    assertEqual(found[0].version, "3.7.0", "the version is reported");
+    assert(found[0].source.startsWith("src/doc-graph.ts:2 ("), `source names the line: ${found[0].source}`);
+    const result = preflight.checkVersionConsistency(root);
+    assertEqual(result.ok, false, "a version typed into the output must fail");
+    assert(result.detail?.includes("src/doc-graph.ts:2"), `detail: ${result.detail}`);
+  });
+
   check("version consistency fails clearly when a versioned file is missing", () => {
     const root = makeFixture({ "README.md": null });
     const result = preflight.checkVersionConsistency(root);
     assertEqual(result.ok, false, "missing README must fail");
     assert(result.detail?.includes("README.md: missing"), `detail: ${result.detail}`);
+  });
+}
+
+function testDocumentLinks(): void {
+  check("document links pass when every relative link resolves", () => {
+    const root = makeFixture({
+      "README.md": [
+        "# GraphFlow (v9.9.9)",
+        "",
+        "[zh](./README.zh.md) · [records](./docs/adr/) · [anchor](#quick-start) · [site](https://example.com/a) · [step](./VSIX-INSTALL.md#step-1)",
+        "",
+      ].join("\n"),
+    });
+    writeFixtureFile(root, "docs/adr/0001-decision.md", "# Decision\n");
+    const result = preflight.checkDocumentLinks(root);
+    assertEqual(result.ok, true, `detail: ${result.detail}`);
+    assertEqual(
+      preflight.extractRelativeLinks("[a](./b.md) [c](#d) [e](https://x.y/z) [f](./g.md#h)").length,
+      2,
+      "a URL and an anchor are not files"
+    );
+  });
+
+  check("document links fail on a link to a removed document", () => {
+    const root = makeFixture({
+      "README.md": "# GraphFlow (v9.9.9)\n\nDetails: [prompt reflex](./docs/prompt-reflex.md).\n",
+    });
+    const result = preflight.checkDocumentLinks(root);
+    assertEqual(result.ok, false, "a link to a removed document must fail");
+    assert(result.detail?.includes("README.md -> ./docs/prompt-reflex.md"), `detail: ${result.detail}`);
   });
 }
 
@@ -412,6 +498,7 @@ function testRunPreflightAggregation(): void {
     for (const expected of [
       "version-consistency",
       "required-files",
+      "document-links",
       "mcp-config",
       "workflow-ci",
       "workflow-publish-npm",
@@ -462,6 +549,7 @@ function testRepositoryIntegration(): void {
     for (const expected of [
       "version-consistency",
       "required-files",
+      "document-links",
       "package-metadata",
       "skill-frontmatter",
       "workflow-ci",
@@ -491,6 +579,7 @@ async function main(): Promise<void> {
   try {
     testVersionConsistency();
     testRequiredFiles();
+    testDocumentLinks();
     testWorkflowContracts();
     testOtherStaticChecks();
     testPackValidation();

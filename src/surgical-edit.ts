@@ -46,7 +46,9 @@ import {
   type SemanticResolvedCall,
 } from "./semantic-index.js";
 import { markSessionFilesEdited } from "./circuit-breaker.js";
-import { commitDirectEditTransaction, commitEditTransaction, contentSha256, prepareEditTransaction, recoverEditTransactions } from "./edit-transaction.js";
+import { commitDirectEditTransaction, commitEditTransaction, contentSha256, prepareEditTransaction, readEditProposalWrites, recoverEditTransactions, type ProposedWrite } from "./edit-transaction.js";
+import { checkProposedWrites } from "./invariants.js";
+import { loadPolicy, type PolicyDecision } from "./policy-engine.js";
 import {
   findMatchingSymbolsInAst,
   formatNumberedLines,
@@ -78,6 +80,8 @@ export interface SurgicalEditInput extends SingleEditSpec {
   rejectOnSyntaxError?: boolean;
   /** Optional callback to check learned user co-edit habits and auto-verify rules. */
   habitHook?: (editedFiles: string[]) => { coEditHints: string[]; autoVerifySummary?: string };
+  /** Repository-policy verdict (v5). Stored with a prepared proposal so the commit re-checks it. */
+  policyDecision?: PolicyDecision;
 }
 
 export interface StaticGuardDiagnostic {
@@ -959,12 +963,15 @@ function executeCrossRepoRename(
 
   const writes = [...stagedWrites].map(([file, item]) => ({ file, before: item.before, after: item.content }));
   const mismatch = writes.find((w) => {
-    const expected = typeof input?.expectedSha256 === "string" ? input.expectedSha256 : input?.expectedSha256?.[w.file];
+    const expected = typeof input?.expectedSha256 === "string" ? input?.expectedSha256 : input?.expectedSha256?.[w.file];
     return expected && expected.replace(/^sha256:/, "") !== contentSha256(w.before);
   });
   if (mismatch) return { ok: false, file: relDecl, touchedFiles: [], mode: "rename", replacedSpan: [sym.line, sym.endLine], newSpan: [sym.line, sym.endLine], diagnostics,
     status: "STALE_BASELINE", text: `STALE_BASELINE [${mismatch.file}] expectedSha256 differs from current file.` };
-  const tx = input?.mode === "prepare" ? prepareEditTransaction(safeRoot, writes) : commitDirectEditTransaction(safeRoot, writes);
+  const invariants = judgeInvariants(safeRoot, writes);
+  if (invariants.rejection) return { ok: false, file: relDecl, touchedFiles: [], mode: "rename", replacedSpan: [sym.line, sym.endLine], newSpan: [sym.line, sym.endLine], diagnostics,
+    status: "REJECTED", text: invariants.rejection };
+  const tx = input?.mode === "prepare" ? prepareEditTransaction(safeRoot, writes, input.policyDecision) : commitDirectEditTransaction(safeRoot, writes);
   if (tx.status === "COMMITTED") {
     for (const w of writes) index.invalidateFile(w.file);
     markSessionFilesEdited(safeRoot, "main", tx.changedFiles);
@@ -985,13 +992,29 @@ function executeCrossRepoRename(
     ...(tx.recoveryId ? { recoveryId: tx.recoveryId } : {}),
     ...(tx.baseHashes ? { baseHashes: tx.baseHashes } : {}),
     ...(tx.diff ? { diff: tx.diff } : {}),
-    text: `${tx.message} Rename '${oldName}' -> '${newName}': ${totalOccurrences} occurrence(s) across ${writes.length} file(s).`,
+    text: `${tx.message} Rename '${oldName}' -> '${newName}': ${totalOccurrences} occurrence(s) across ${writes.length} file(s).${invariants.notes.length ? `\n${invariants.notes.join("\n")}` : ""}`,
   };
+}
+
+/**
+ * Architecture invariants over the content `gf_edit` is about to write (M6). Nothing is on
+ * disk yet, so the file as it is now is the baseline and a rejection leaves it untouched.
+ * A rejected call is `rejection`; otherwise `notes` carry the warnings for the response.
+ */
+function judgeInvariants(safeRoot: string, writes: ProposedWrite[]): { rejection?: string; notes: string[] } {
+  const state = loadPolicy(safeRoot);
+  const check = state.status === "invalid" ? undefined : checkProposedWrites(safeRoot, writes, state.policy);
+  if (!check || check.violations.length === 0) return { notes: [] };
+  return check.blocked ? { rejection: check.notes.join("\n"), notes: [] } : { notes: check.notes };
 }
 
 export function executeSurgicalEdit(input: SurgicalEditInput): SurgicalEditResult {
   const safeRootForCommit = resolveSafeWorkspaceRoot(input.rootDir);
   if (input.mode === "commit") {
+    const writes = input.proposalId ? readEditProposalWrites(safeRootForCommit, input.proposalId) : undefined;
+    const invariants = writes ? judgeInvariants(safeRootForCommit, writes) : undefined;
+    if (writes && invariants?.rejection) return { ok: false, file: input.file, touchedFiles: [], mode: "batch", replacedSpan: [0, 0], newSpan: [0, 0],
+      diagnostics: [], status: "REJECTED", text: invariants.rejection };
     const tx = input.proposalId ? commitEditTransaction(safeRootForCommit, input.proposalId) : { status: "REJECTED" as const, changedFiles: [], message: "REJECTED [missing-proposalId]" };
     if (tx.status === "COMMITTED") {
       const index = getWorkspaceAstIndex(safeRootForCommit);
@@ -1000,7 +1023,7 @@ export function executeSurgicalEdit(input: SurgicalEditInput): SurgicalEditResul
     }
     return { ok: tx.status === "COMMITTED", file: tx.changedFiles[0] ?? input.file, touchedFiles: tx.changedFiles,
       mode: "batch", replacedSpan: [0, 0], newSpan: [0, 0], diagnostics: [], status: tx.status,
-      ...(tx.recoveryId ? { recoveryId: tx.recoveryId } : {}), text: tx.message };
+      ...(tx.recoveryId ? { recoveryId: tx.recoveryId } : {}), text: [tx.message, ...invariants?.notes ?? []].join("\n") };
   }
   const unresolvedRecovery = recoverEditTransactions(safeRootForCommit);
   if (unresolvedRecovery.length > 0) return { ok: false, file: input.file, touchedFiles: [], mode: "batch", replacedSpan: [0, 0], newSpan: [0, 0], diagnostics: [], status: "RECOVERABLE_FAILURE", recoveryId: unresolvedRecovery[0]!, text: `RECOVERABLE_FAILURE [${unresolvedRecovery.join(", ")}] manual recovery needed.` };
@@ -1396,7 +1419,11 @@ export function executeSurgicalEdit(input: SurgicalEditInput): SurgicalEditResul
   });
   if (mismatch) return { ok: false, file: primaryFile, touchedFiles: [], mode: "batch", replacedSpan: [0, 0], newSpan: [0, 0], diagnostics,
     status: "STALE_BASELINE", text: `STALE_BASELINE [${mismatch.file}] expectedSha256 differs from current file.` };
-  const tx = input.mode === "prepare" ? prepareEditTransaction(safeRoot, writes) : commitDirectEditTransaction(safeRoot, writes);
+  const invariants = judgeInvariants(safeRoot, writes);
+  if (invariants.rejection) return { ok: false, file: primaryFile, touchedFiles: [], mode: specs.length > 1 ? "batch" : (primaryStaged?.mode ?? "symbol"),
+    replacedSpan: primaryStaged?.firstReplacedSpan ?? [0, 0], newSpan: primaryStaged?.firstNewSpan ?? [0, 0],
+    diagnostics, status: "REJECTED", text: invariants.rejection };
+  const tx = input.mode === "prepare" ? prepareEditTransaction(safeRoot, writes, input.policyDecision) : commitDirectEditTransaction(safeRoot, writes);
   const touchedFiles = tx.status === "COMMITTED" ? tx.changedFiles : [];
   if (tx.status === "COMMITTED") {
     for (const file of touchedFiles) index.invalidateFile(file);
@@ -1444,6 +1471,6 @@ export function executeSurgicalEdit(input: SurgicalEditInput): SurgicalEditResul
     ...(tx.recoveryId ? { recoveryId: tx.recoveryId } : {}),
     ...(tx.baseHashes ? { baseHashes: tx.baseHashes } : {}),
     ...(tx.diff ? { diff: tx.diff } : {}),
-    text: [tx.message, ...(tx.status === "COMMITTED" ? [summaryHeader] : []), ...(autoVerifyLine ? [autoVerifyLine] : []), ...diagLines].join("\n"),
+    text: [tx.message, ...(tx.status === "COMMITTED" ? [summaryHeader] : []), ...(autoVerifyLine ? [autoVerifyLine] : []), ...diagLines, ...invariants.notes].join("\n"),
   };
 }

@@ -325,7 +325,7 @@ export function dehydrateCommandOutput(params: {
  */
 const TEST_DIR_RE = /(?:^|\/)(?:test|tests|__tests__|spec)\//;
 
-function isTestFilePath(relPath: string): boolean {
+export function isTestFilePath(relPath: string): boolean {
   const normalized = relPath.replace(/\\/g, "/");
   const base = basename(normalized);
   const ext = base.slice(base.lastIndexOf(".")).toLowerCase();
@@ -959,7 +959,11 @@ function parsePorcelainZ(raw: string): string[] {
  * Ultra-fast Multi-Language Diff-to-Test Impact Router (<15ms across 400+ files):
  * Supports TypeScript/JS, Python, Go, Rust, C/C++, and C# test conventions.
  */
-export function resolveAffectedTests(rootDir: string, explicitChangedFiles?: string[]): {
+export function resolveAffectedTests(
+  rootDir: string,
+  explicitChangedFiles?: string[],
+  options: { maxHops?: number } = {}
+): {
   changedFiles: string[];
   affectedTests: string[];
 } {
@@ -1005,7 +1009,9 @@ export function resolveAffectedTests(rootDir: string, explicitChangedFiles?: str
   // regex scan over cached specifiers, and the loop stops as soon as nothing
   // new is tainted.
   const specCache = new Map<string, string[]>();
-  const MAX_ROUTING_HOPS = 6;
+  // The ceiling stays 6. A repository policy may lower it (`tests.maxHops`, PR verification).
+  const requestedHops = Math.trunc(options.maxHops ?? 6);
+  const MAX_ROUTING_HOPS = Number.isFinite(requestedHops) ? Math.min(6, Math.max(1, requestedHops)) : 6;
   for (let hop = 0; hop < MAX_ROUTING_HOPS; hop++) {
     let grew = false;
     for (const relPath of allFiles) {

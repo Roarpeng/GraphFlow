@@ -12,6 +12,11 @@
  * Run from the repo root after `npm run build`:
  *   node scripts/benchmark.mjs
  * It writes benchmarks/latest.md + benchmarks/latest.json (untracked cache dir).
+ *
+ * Precision mode (ADR-004), a report of its own:
+ *   node scripts/benchmark.mjs --precision [--repo <path> --labels <labels.json>]
+ * measures call-site recall, false positives per evidence tier and test routing on the
+ * hand-labelled fixtures in tests/fixtures/.precision, and rewrites benchmarks/precision.md.
  */
 import { createRequire } from "node:module";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -23,9 +28,60 @@ const rootDir = resolve(process.cwd());
 const gf = require(join(rootDir, "dist", "index.js"));
 const pkg = JSON.parse(readFileSync(join(rootDir, "package.json"), "utf8"));
 
+// 0. Precision mode -----------------------------------------------------------------
+// It stops after its own report: a deterministic precision table, not a latency run.
+if (process.argv.includes("--precision")) {
+  await runPrecision(process.argv.slice(2));
+  process.exit(0);
+}
+
+async function runPrecision(args) {
+  const { evaluatePrecision, formatPrecisionMarkdown, loadFixtures, loadRepositoryFixture, warmIndex } = await import("./precision-lib.mjs");
+  const option = (name) => {
+    const index = args.indexOf(name);
+    return index >= 0 ? args[index + 1] : undefined;
+  };
+  const repo = option("--repo");
+  const labels = option("--labels");
+  if ((repo === undefined) !== (labels === undefined)) throw new Error("--repo and --labels go together");
+  const fixtures = repo !== undefined && labels !== undefined
+    ? loadRepositoryFixture(resolve(repo), resolve(labels))
+    : loadFixtures(join(rootDir, "tests", "fixtures", ".precision"));
+  const result = evaluatePrecision(fixtures, {
+    index: (dir) => gf.getWorkspaceAstIndex(dir),
+    warm: warmIndex,
+    blast: (index, file, symbol) => gf.computeBlastRadius(index, file, symbol, 500),
+    route: (dir, files) => gf.resolveAffectedTests(dir, files),
+  });
+  if (result.labelErrors.length > 0) throw new Error(`the labels do not match the fixtures:\n${result.labelErrors.join("\n")}`);
+  const markdown = formatPrecisionMarkdown(result, { version: pkg.version });
+  mkdirSync(join(rootDir, "benchmarks"), { recursive: true });
+  writeFileSync(join(rootDir, "benchmarks", "precision.md"), `${markdown}\n`, "utf8");
+  writeFileSync(join(rootDir, "benchmarks", "precision.json"), `${JSON.stringify({ version: pkg.version, generatedAt: new Date().toISOString(), ...result }, null, 2)}\n`, "utf8");
+  console.log(markdown);
+}
+
 const tokens = (text) => Math.max(1, Math.ceil(Buffer.byteLength(text, "utf8") / 4));
 const pct = (before, after) => (before > 0 ? ((before - after) / before) * 100 : 0);
 const fmt = (n) => n.toLocaleString("en-US");
+
+// A timing row is the median of seven timed rounds after five untimed ones. A single first
+// call in a cold process reported 51–788 ms for the same graph, and rounds 2–4 of a
+// blast-radius query still take about twice their settled time.
+const TIMING_WARMUP = 5;
+const TIMING_ROUNDS = 7;
+const timedMedian = (operation) => {
+  let result;
+  for (let round = 0; round < TIMING_WARMUP; round += 1) result = operation();
+  const samples = [];
+  for (let round = 0; round < TIMING_ROUNDS; round += 1) {
+    const started = performance.now();
+    result = operation();
+    samples.push(performance.now() - started);
+  }
+  samples.sort((a, b) => a - b);
+  return { ms: Math.round(samples[Math.floor(samples.length / 2)] * 10) / 10, result };
+};
 const rows = [];
 const json = { version: pkg.version, generatedAt: new Date().toISOString(), metrics: {} };
 
@@ -87,11 +143,12 @@ function record(id, label, before, after, extra = {}) {
 {
   const started = Date.now();
   const result = gf.execAndDehydrate({ rootDir, command: "npm test", timeoutMs: 300_000 });
-  record("pass-dehydrate", `Passing test suite: raw vs dehydrated (${Date.now() - started}ms)`, result.rawEstimatedTokens, result.dehydratedTokens, {
+  record("pass-dehydrate", `${result.ok ? "Passing" : "FAILED"} test suite: raw vs dehydrated (${Date.now() - started}ms)`, result.rawEstimatedTokens, result.dehydratedTokens, {
     exitCode: result.exitCode,
     rawBytes: result.rawBytes,
     ok: result.ok,
   });
+  if (!result.ok) console.error(`npm test exited with ${result.exitCode}:\n${result.text}`);
 }
 
 // 5. Failure dehydration with source context --------------------------------
@@ -121,9 +178,7 @@ function record(id, label, before, after, extra = {}) {
 // 6. Knowledge graph ---------------------------------------------------------
 {
   const index = gf.getWorkspaceAstIndex(rootDir);
-  const started = Date.now();
-  const graph = gf.buildKnowledgeGraphData(index);
-  const elapsed = Date.now() - started;
+  const { ms: elapsed, result: graph } = timedMedian(() => gf.buildKnowledgeGraphData(index));
   const kinds = {};
   for (const edge of graph.edges) kinds[edge.kind] = (kinds[edge.kind] ?? 0) + 1;
   rows.push({
@@ -132,42 +187,40 @@ function record(id, label, before, after, extra = {}) {
     before: null,
     after: elapsed,
     saving: null,
-    extra: { nodes: graph.nodes.length, edges: graph.edges.length, kinds },
+    extra: { nodes: graph.nodes.length, edges: graph.edges.length, kinds, rounds: TIMING_ROUNDS },
   });
-  json.metrics.graph = { ms: elapsed, nodes: graph.nodes.length, edges: graph.edges.length, kinds };
+  json.metrics.graph = { ms: elapsed, nodes: graph.nodes.length, edges: graph.edges.length, kinds, rounds: TIMING_ROUNDS };
 }
 
 // 7. Affected-test routing ---------------------------------------------------
 {
-  const started = Date.now();
-  const result = gf.resolveAffectedTests(rootDir, ["src/dehydrator.ts"]);
-  const elapsed = Date.now() - started;
+  const { ms: elapsed, result } = timedMedian(() => gf.resolveAffectedTests(rootDir, ["src/dehydrator.ts"]));
   rows.push({
     id: "affected",
     label: "Affected-test routing (changed src/dehydrator.ts)",
     before: null,
     after: elapsed,
     saving: null,
-    extra: { tests: result.affectedTests.length },
+    extra: { tests: result.affectedTests.length, rounds: TIMING_ROUNDS },
   });
-  json.metrics.affected = { ms: elapsed, changedFiles: result.changedFiles.length, affectedTests: result.affectedTests };
+  json.metrics.affected = { ms: elapsed, rounds: TIMING_ROUNDS, changedFiles: result.changedFiles.length, affectedTests: result.affectedTests };
 }
 
 // 8. Blast radius ------------------------------------------------------------
 {
   const index = gf.getWorkspaceAstIndex(rootDir);
-  const started = Date.now();
-  const blast = gf.computeBlastRadius(index, "src/ast-engine.ts", "analyzeSourceFile");
-  const elapsed = Date.now() - started;
+  const { ms: elapsed, result: blast } = timedMedian(() =>
+    gf.computeBlastRadius(index, "src/ast-engine.ts", "analyzeSourceFile")
+  );
   rows.push({
     id: "blast",
     label: "Blast radius (analyzeSourceFile)",
     before: null,
     after: elapsed,
     saving: null,
-    extra: { callSites: blast.totalCallSites, importers: blast.importers.length },
+    extra: { callSites: blast.totalCallSites, importers: blast.importers.length, rounds: TIMING_ROUNDS },
   });
-  json.metrics.blast = { ms: elapsed, callSites: blast.totalCallSites, importers: blast.importers.length };
+  json.metrics.blast = { ms: elapsed, rounds: TIMING_ROUNDS, callSites: blast.totalCallSites, importers: blast.importers.length };
 }
 
 // Report ---------------------------------------------------------------------

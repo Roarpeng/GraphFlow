@@ -176,7 +176,7 @@ function runGraphFlowHook(stdinPayload) {
     windowsHide: true,
   };
 
-  const exec = (args) => {
+  const runWithRuntime = (args) => {
     for (const runtime of jsRuntimeCandidates()) {
       try {
         const res = spawnSync(runtime, args, { ...SPAWN_OPTS, input: stdinPayload });
@@ -195,12 +195,12 @@ function runGraphFlowHook(stdinPayload) {
   };
 
   for (const cli of graphflowCliCandidates()) {
-    const result = exec([cli, "hook", "user-prompt"]);
+    const result = runWithRuntime([cli, "hook", "user-prompt"]);
     if (result) return result;
   }
   const npxArgs = ["-y", `--package=${GRAPHFLOW_PACKAGE}`, "graphflow", "hook", "user-prompt"];
   for (const npxCli of npxCliCandidates()) {
-    const result = exec([npxCli, ...npxArgs]);
+    const result = runWithRuntime([npxCli, ...npxArgs]);
     if (result) return result;
   }
   return undefined;
