@@ -1,6 +1,6 @@
 # ADR-007: Architecture invariants are data in the policy; only an introduced violation blocks; extension hooks are registered in code
 
-- **Status:** accepted (new, 2026-12-05)
+- **Status:** accepted (new, 2026-12-05; amended 2026-12-08 by [ADR-009](./0009-repository-immune-system.md): a fifth kind, `forbidExport`, and `receiverType` for `forbidCallInPath`)
 
 ## Context
 
@@ -14,9 +14,9 @@ pull request run arbitrary code in CI.
 
 ## Decision
 
-- Four rule kinds live in `graphflow.policy.json` under `invariants`:
-  `forbidImport`, `forbidCallInPath`, `requireWrapper`, `signatureFreeze`. A rule is
-  data; the number of rules is not limited.
+- Five rule kinds live in `graphflow.policy.json` under `invariants`:
+  `forbidImport`, `forbidCallInPath`, `requireWrapper`, `signatureFreeze` and, since
+  2026-12-08, `forbidExport`. A rule is data; the number of rules is not limited.
 - `src/invariants.ts` compiles them into assertions over the AST the index already
   holds. No LLM, no new engine, no type information: a rule sees names.
 - A rule reports only what a change **introduces**. The baseline is the merge base in

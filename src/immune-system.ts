@@ -17,9 +17,9 @@
  *       one with zero MCP or hook support — is deterministically gated.
  *
  *  2. `immunizeRepository` (`graphflow immunize`):
- *     - Compiles real-world pain (Git fix-commit patterns + Cross-Agent Session Bus
- *       repeated dead-ends) into new, verified, deduplicated deterministic antibodies
- *       (`InvariantRule`s) in `graphflow.policy.json`.
+ *     - Compiles Git fix-commit patterns into new, verified, deduplicated deterministic
+ *       antibodies (`InvariantRule`s) in `graphflow.policy.json`, and reports the
+ *       repeated dead-ends of the Cross-Agent Session Bus as hints.
  */
 
 import { createHash } from "node:crypto";
