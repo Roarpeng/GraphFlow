@@ -21,7 +21,7 @@
 - **调用点精度。** 爆炸半径里的每个调用点带证据层级：`proven`、`typed` 或 `heuristic`。
 - **仓库审计。** `graphflow audit-repo` 报告变更风险，并用 `--mine-rules` 给出候选不变量。
 
-细节见下文；[演进开发指南](./docs/graphflow-v4-dev-guide.html)是 4.0 门禁所依据的方案。
+细节见下文。
 
 ## 四个外科手术工具
 
@@ -146,7 +146,7 @@ jobs:
           comment-pr: true
 ```
 
-action 把 `verdict`、`blast-radius` 和 `invariant-violations` 写入输出，把 PR 卡片加到步骤摘要和一条置顶评论里，把 SARIF 上传到 Code Scanning；门禁退出码不为 0 时让 job 失败。
+action 把 `verdict`、`blast-radius` 和 `invariant-violations` 写入输出，把 PR 卡片加到步骤摘要和一条置顶评论里，把 SARIF 上传到 Code Scanning；门禁退出码不为 0 时让 job 失败。`Roarpeng/GraphFlow@v4` 始终指向 4.x 的最新版本。
 
 ## 仓库免疫系统
 
@@ -199,6 +199,5 @@ node scripts/v4-ab-report.mjs --check-corpus  # 校验 30 个任务的 v4 A/B �
 
 ## 文档
 
-- [GraphFlow v5 演进开发指南](./docs/graphflow-v4-dev-guide.html) —— 4.0 变更门禁所依据的方案
-- [架构决策记录](./docs/adr/)
+- [架构决策记录](./docs/adr/) —— 4.0 背后的决策
 - [VSIX 安装](./VSIX-INSTALL.md)

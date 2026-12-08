@@ -2,7 +2,7 @@
   "name": "graphflow",
   "publisher": "roarpeng",
   "displayName": "GraphFlow Token-First Surgical Engine",
-  "description": "Token-First Surgical Code Engine for AI Coding Agents: true AST for TypeScript/JS plus structural analyzers for Python, Go, Rust, C/C++, C#; receiver-type-aware Blast Radius, safe rename, real best-effort knowledge-graph edges, tsconfig-alias-aware affected tests, Output Dehydrator (98.7% fewer test-log tokens on the repo suite), Git Co-Change Miner & Habit Macros.",
+  "description": "Deterministic change gate, cross-agent session bus, repository immune system, and Token-First surgical engine (true AST for TS/JS, Python, Go, Rust, C/C++, C#) for AI coding agents across 22 hosts.",
   "icon": "media/graphflow.png",
   "version": "4.0.0",
   "license": "Apache-2.0",

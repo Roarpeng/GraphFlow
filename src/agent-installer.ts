@@ -187,12 +187,12 @@ export function getSkillMdContent(): string {
 
 export const CURSOR_RULE_MDC_CONTENT = [
   "---",
-  "description: GraphFlow 3.1 Token-First Surgical Code Engine rules (gf_read, gf_edit, gf_exec, gf_macro)",
+  "description: GraphFlow Token-First Surgical Code Engine rules (gf_read, gf_edit, gf_exec, gf_macro)",
   "globs: **/*",
   "alwaysApply: true",
   "---",
   "",
-  "# GraphFlow 3.1 Surgical Mode (外科手术省 Token 模式)",
+  "# GraphFlow Surgical Mode (外科手术省 Token 模式)",
   "",
   "- Pass `rootDir` as this project's absolute path on `gf_*` calls (never `~`, AppData, or unexpanded `${workspaceFolder}`) so global MCP (`user-graphflow`) binds to this repo; when omitted, GraphFlow resolves via active-workspace hooks and target file probing.",
   "- Prefer `gf_read` (`targets: [\"path/file#symbol\"]` or `q: \"keyword / 中文关键词\"`) over reading entire large files (>250 lines).",

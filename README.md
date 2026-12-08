@@ -21,7 +21,7 @@
 - **Call-site precision.** Each blast-radius call site carries its evidence tier: `proven`, `typed` or `heuristic`.
 - **Repository audit.** `graphflow audit-repo` reports change risk and suggests invariant rules (`--mine-rules`).
 
-Details follow below; [the development guide](./docs/graphflow-v4-dev-guide.html) is the plan the 4.0 gate was built from.
+Details follow below.
 
 ## The Four Surgical Tools
 
@@ -146,7 +146,7 @@ jobs:
           comment-pr: true
 ```
 
-The action writes `verdict`, `blast-radius` and `invariant-violations` to its outputs, adds the PR card to the step summary and to a sticky comment, uploads the SARIF to Code Scanning, and fails the job with the gate's exit code when that is not 0.
+The action writes `verdict`, `blast-radius` and `invariant-violations` to its outputs, adds the PR card to the step summary and to a sticky comment, uploads the SARIF to Code Scanning, and fails the job with the gate's exit code when that is not 0. `Roarpeng/GraphFlow@v4` follows the latest 4.x release.
 
 ## Repository immune system
 
@@ -199,6 +199,5 @@ node scripts/v4-ab-report.mjs --check-corpus  # validate the 30-task v4 A/B corp
 
 ## Docs
 
-- [GraphFlow v5 evolution development guide](./docs/graphflow-v4-dev-guide.html) — the plan behind the 4.0 change gate
-- [Architecture decision records](./docs/adr/)
+- [Architecture decision records](./docs/adr/) — the decisions behind 4.0
 - [VSIX install](./VSIX-INSTALL.md)
