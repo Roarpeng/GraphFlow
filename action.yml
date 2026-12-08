@@ -7,7 +7,7 @@ branding:
 
 inputs:
   base-ref:
-    description: "Git ref of the base branch (default: origin/${{ github.base_ref }} or HEAD~1)"
+    description: "Git ref of the base branch (defaults to origin/<base_ref> on PRs, or HEAD~1)"
     required: false
     default: ""
   head-ref:

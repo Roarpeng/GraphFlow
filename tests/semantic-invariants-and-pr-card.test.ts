@@ -247,5 +247,12 @@ test("root action.yml exists and defines composite GraphFlow CI Gate inputs & ou
     !yml.includes("./dist/cli.js"),
     "action.yml must check $GF_ACTION_PATH/dist/cli.js instead of caller ./dist/cli.js"
   );
+  // GitHub Actions evaluates `${{ ... }}` inside input descriptions with no `github` context,
+  // which fails manifest loading with TemplateValidationException before any step runs.
+  for (const line of yml.split(/\r?\n/)) {
+    if (/^\s*description:\s*/.test(line)) {
+      assert.ok(!line.includes("${{"), `action.yml description must not contain expressions: ${line.trim()}`);
+    }
+  }
 });
 console.log(`\nALL ${passed} SEMANTIC-INVARIANTS & PR-CARD TESTS PASSED.`);
