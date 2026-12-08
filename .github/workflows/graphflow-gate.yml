@@ -34,7 +34,7 @@ jobs:
         with:
           fetch-depth: 0 # verify-pr needs the full base...head history
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "20"
           cache: npm
