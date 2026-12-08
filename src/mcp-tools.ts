@@ -41,6 +41,13 @@ import {
   recordCrossAgentActivity,
 } from "./doc-graph.js";
 import {
+  buildHandoffCapsule,
+  formatHandoffCapsuleText,
+  hasActionableHandoffSignal,
+  recordSessionEdit,
+  recordSessionExec,
+} from "./session-bus.js";
+import {
   discoverCandidateWorkspaces,
   executeSurgicalRead,
   getWorkspaceAstIndex,
@@ -393,13 +400,28 @@ function executeV3ToolCallCore(
         habitHook: (touchedFiles) => evaluatePostEditHabits(rootDir, touchedFiles, true),
       });
 
-      if (editRes.status !== "PREPARED") recordCrossAgentActivity(rootDir, {
-        agentHint: sessionId,
-        action: "edit",
-        summary: `${editRes.mode} on ${(editRes.touchedFiles.length > 0 ? editRes.touchedFiles : [editRes.file]).join(", ")}${symbol ? "#" + symbol : ""}`,
-        files: editRes.touchedFiles.length > 0 ? editRes.touchedFiles : [editRes.file],
-        ok: editRes.ok,
-      });
+      if (editRes.status !== "PREPARED") {
+        const editedFiles = editRes.touchedFiles.length > 0 ? editRes.touchedFiles : [editRes.file];
+        recordCrossAgentActivity(rootDir, {
+          agentHint: sessionId,
+          action: "edit",
+          summary: `${editRes.mode} on ${editedFiles.join(", ")}${symbol ? "#" + symbol : ""}`,
+          files: editedFiles,
+          ok: editRes.ok,
+        });
+        try {
+          recordSessionEdit(rootDir, {
+            sessionId,
+            source: "mcp",
+            files: editedFiles,
+            ...(symbol ? { symbols: [symbol] } : {}),
+            summary: `gf_edit(${editRes.mode}) on ${editedFiles.join(", ")}${symbol ? "#" + symbol : ""}`,
+            ok: editRes.ok,
+          });
+        } catch {
+          // non-fatal
+        }
+      }
       if (editRes.status === "COMMITTED") for (const tf of editRes.touchedFiles) {
         const targetKey = symbol && tf === editRes.file ? `${tf}#${symbol}` : tf;
         recordTrajectoryAndMine(rootDir, {
@@ -604,6 +626,18 @@ function executeV3ToolCallCore(
             }
           : {}),
       });
+      try {
+        recordSessionExec(rootDir, {
+          sessionId,
+          source: "mcp",
+          command: cmd,
+          exitCode: execRes.exitCode,
+          outputSummary: execRes.text,
+          errorOutput: execRes.text,
+        });
+      } catch {
+        // non-fatal
+      }
       const fingerprint = execRes.ok ? undefined : failureFingerprint(rootDir, cmd, execRes.text, currentChanges);
       const cb = recordTestAndCheckCircuitBreaker(rootDir, sessionId, cmd, execRes.ok, 3, fingerprint, patchHash);
       const cbNote = cb.tripped && cb.rescuePacket ? `\n\n${cb.rescuePacket}` : "";
@@ -689,7 +723,14 @@ function executeV3ToolCallCore(
         );
       }
       if (action === "brief") {
-        return plainTextResponse(generateCrossAgentBrief(getWorkspaceAstIndex(rootDir)));
+        const legacyBrief = generateCrossAgentBrief(getWorkspaceAstIndex(rootDir));
+        const capsule = buildHandoffCapsule(rootDir);
+        const handoffHeader = hasActionableHandoffSignal(capsule)
+          ? `${formatHandoffCapsuleText(capsule, { wrapTag: true })}
+
+`
+          : "";
+        return plainTextResponse(`${handoffHeader}${legacyBrief}`);
       }
       if (action === "mine-git") {
         const gitRes = syncGitCoChangeHabits(rootDir);

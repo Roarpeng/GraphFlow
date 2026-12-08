@@ -29,6 +29,11 @@ import { SUPPORTED_SOURCE_EXTS, analyzeSourceFile, resolveRelativeImportPath, so
 import type { ProposedWrite } from "./edit-transaction.js";
 import { globToRegExp, type InvariantKind, type InvariantRule, type PolicyFile } from "./policy-engine.js";
 import { getWorkspaceAstIndex } from "./slicer.js";
+import {
+  SEMANTIC_CONFIDENCE_MIN,
+  getSemanticIndex,
+  type SemanticIndex,
+} from "./semantic-index.js";
 
 export interface InvariantViolation {
   ruleId: string;
@@ -56,6 +61,8 @@ export interface InvariantEvaluateOptions {
   all?: boolean;
   /** Indexed files, for resolving relative imports. Read only when a rule needs it. */
   knownFiles?: () => ReadonlySet<string>;
+  /** Optional semantic index for barrel re-export resolution & receiverType checks. */
+  semanticIndex?: SemanticIndex;
 }
 
 export interface WorkspaceInvariantResult {
@@ -419,9 +426,11 @@ interface CompiledRule {
   rule: InvariantRule;
   in: (path: string) => boolean;
   from?: (imp: ImportRef) => boolean;
+  fromRaw?: string;
   wrapper?: (imp: ImportRef) => boolean;
   /** `receiver.name` is split; a plain `name` matches member calls too. */
   call?: { name: string; receiver?: string };
+  exportPattern?: RegExp;
 }
 
 function compileRules(rules: readonly InvariantRule[]): CompiledRule[] {
@@ -430,7 +439,8 @@ function compileRules(rules: readonly InvariantRule[]): CompiledRule[] {
     return {
       rule,
       in: pathMatcher(rule.in),
-      ...(rule.from !== undefined ? { from: moduleMatcher(rule.from) } : {}),
+      ...(rule.from !== undefined ? { from: moduleMatcher(rule.from), fromRaw: rule.from } : {}),
+      ...(rule.pattern !== undefined ? { exportPattern: new RegExp(rule.pattern) } : {}),
       ...(rule.wrapper !== undefined ? { wrapper: moduleMatcher(rule.wrapper) } : {}),
       ...(rule.call !== undefined
         ? { call: parts?.length === 2 ? { name: parts[1]!, receiver: parts[0]! } : { name: rule.call } }
@@ -441,9 +451,10 @@ function compileRules(rules: readonly InvariantRule[]): CompiledRule[] {
 
 const DEFAULT_EXPLANATION: Record<InvariantKind, (rule: InvariantRule) => string> = {
   forbidImport: (rule) => `files matching "${rule.in}" do not import "${rule.from}"`,
-  forbidCallInPath: (rule) => `files matching "${rule.in}" do not call "${rule.call}"${rule.from ? ` from "${rule.from}"` : ""}`,
+  forbidCallInPath: (rule) => `files matching "${rule.in}" do not call "${rule.receiverType ? `${rule.receiverType}.${rule.call}` : rule.call}"${rule.from ? ` from "${rule.from}"` : ""}`,
   requireWrapper: (rule) => `in files matching "${rule.in}", "${rule.call}" is only called through "${rule.wrapper}"`,
   signatureFreeze: (rule) => `the parameter list of "${rule.symbol}" is frozen`,
+  forbidExport: (rule) => `files matching "${rule.in}" do not export ${rule.symbol ? `"${rule.symbol}"` : `symbols matching /${rule.pattern}/`}`,
 };
 
 function violation(rule: InvariantRule, file: string, key: string, fact: string, line?: number): InvariantViolation {
@@ -478,15 +489,96 @@ function sourceNameOf(call: CallRef, imports: ImportRef[]): string {
  * one is given. An alias (`launch` for `spawn`) can only be followed together with `from`:
  * the module is what says which `spawn` is meant.
  */
-function callMatches(compiled: CompiledRule, call: CallRef, imports: ImportRef[]): boolean {
+function declaredLocalReceiverType(lines: readonly string[], receiver: string): string | undefined {
+  const escaped = receiver.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const typeRe = new RegExp(
+    `\\b(?:const|let|var)\\s+${escaped}\\s*:\\s*([A-Za-z_$][A-Za-z0-9_$]*)|` +
+      `\\b(?:const|let|var)\\s+${escaped}\\s*=\\s*new\\s+([A-Za-z_$][A-Za-z0-9_$]*)|` +
+      `\\b${escaped}\\s*:\\s*([A-Za-z_$][A-Za-z0-9_$]*)\\s*[,)]`
+  );
+  for (const line of lines) {
+    const m = line.match(typeRe);
+    if (m) return m[1] ?? m[2] ?? m[3];
+  }
+  return undefined;
+}
+
+function moduleMatchesResolvedFile(fromPattern: string, resolvedFile: string): boolean {
+  const normFile = resolvedFile.replace(/\\/g, "/").replace(/^\.\//, "");
+  const normPat = fromPattern.replace(/\\/g, "/").replace(/^\.\//, "");
+  if (normFile === normPat) return true;
+  if (normPat.includes("*")) return pathMatcher(normPat)(normFile);
+  return normFile.replace(/\.[^.]+$/, "") === normPat.replace(/\.[^.]+$/, "");
+}
+
+function callMatches(
+  compiled: CompiledRule,
+  call: CallRef,
+  imports: ImportRef[],
+  relPath: string,
+  lines: readonly string[],
+  semanticIndex?: SemanticIndex,
+): boolean {
   const wanted = compiled.call!;
+  const wantedReceiverType = compiled.rule.receiverType;
+
+  // Semantic receiverType check: match `x.method()` ONLY when `x` has type `receiverType`
+  if (wantedReceiverType) {
+    if (call.name !== wanted.name || !call.receiver) return false;
+    if (semanticIndex) {
+      const resolved = semanticIndex.resolveCall(relPath, {
+        callee: `${call.receiver}.${call.name}`,
+        line: call.line,
+        argsCount: 0,
+      });
+      if (
+        resolved.confidence >= SEMANTIC_CONFIDENCE_MIN &&
+        resolved.parentClass === wantedReceiverType
+      ) {
+        return true;
+      }
+    }
+    const localType = declaredLocalReceiverType(lines, call.receiver);
+    return localType === wantedReceiverType;
+  }
+
   if (wanted.receiver !== undefined && call.receiver !== wanted.receiver) return false;
   const aliased = call.receiver === undefined && call.name !== wanted.name;
-  if (aliased && (!compiled.from || importedNameOf(imports, call.name) !== wanted.name)) return false;
+  if (aliased && (!compiled.from || importedNameOf(imports, call.name) !== wanted.name)) {
+    if (semanticIndex && compiled.fromRaw) {
+      const resolved = semanticIndex.resolveCall(relPath, { callee: call.name, line: call.line, argsCount: 0 });
+      if (
+        resolved.confidence >= SEMANTIC_CONFIDENCE_MIN &&
+        resolved.targetFile &&
+        resolved.targetSymbol === wanted.name &&
+        moduleMatchesResolvedFile(compiled.fromRaw, resolved.targetFile)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
   if (call.receiver !== undefined && call.name !== wanted.name) return false;
   if (!compiled.from) return true;
   const local = call.receiver ?? call.name;
-  return imports.some((imp) => compiled.from!(imp) && imp.bindings.some((item) => item.local === local));
+  const directImportMatch = imports.some(
+    (imp) => compiled.from!(imp) && imp.bindings.some((item) => item.local === local)
+  );
+  if (directImportMatch) return true;
+
+  // Semantic barrel re-export resolution: catches calls imported via an intermediate barrel file!
+  if (semanticIndex && compiled.fromRaw) {
+    const callee = call.receiver ? `${call.receiver}.${call.name}` : call.name;
+    const resolved = semanticIndex.resolveCall(relPath, { callee, line: call.line, argsCount: 0 });
+    if (
+      resolved.confidence >= SEMANTIC_CONFIDENCE_MIN &&
+      resolved.targetFile &&
+      moduleMatchesResolvedFile(compiled.fromRaw, resolved.targetFile)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 interface FileFacts {
@@ -542,7 +634,7 @@ function declarationOf(facts: FileFacts, relPath: string, symbol: string): { dec
   return { declared: names !== undefined, names: names ?? [], line: last.line };
 }
 
-function ruleViolations(compiled: CompiledRule, relPath: string, facts: FileFacts, previous?: FileFacts): InvariantViolation[] {
+function ruleViolations(compiled: CompiledRule, relPath: string, facts: FileFacts, previous?: FileFacts, semanticIndex?: SemanticIndex): InvariantViolation[] {
   const { rule } = compiled;
   const found: InvariantViolation[] = [];
   if (rule.kind === "forbidImport") {
@@ -551,8 +643,18 @@ function ruleViolations(compiled: CompiledRule, relPath: string, facts: FileFact
     }
   } else if (rule.kind === "forbidCallInPath") {
     for (const call of facts.calls) {
-      if (callMatches(compiled, call, facts.imports)) {
-        found.push(violation(rule, relPath, `call|${compiled.call!.receiver ?? ""}.${call.name}`, `calls "${rule.call}"`, call.line));
+      if (callMatches(compiled, call, facts.imports, relPath, facts.lines, semanticIndex)) {
+        const label = rule.receiverType ? `${rule.receiverType}.${rule.call}` : rule.call;
+        found.push(violation(rule, relPath, `call|${rule.receiverType ?? compiled.call!.receiver ?? ""}.${call.name}`, `calls "${label}"`, call.line));
+      }
+    }
+  } else if (rule.kind === "forbidExport") {
+    for (const sym of facts.analysis.symbols) {
+      if (!sym.exported) continue;
+      const hitExact = rule.symbol !== undefined && sym.name === rule.symbol;
+      const hitPattern = compiled.exportPattern !== undefined && compiled.exportPattern.test(sym.name);
+      if (hitExact || hitPattern) {
+        found.push(violation(rule, relPath, `export|${sym.name}`, `exports forbidden symbol "${sym.name}"`, sym.line));
       }
     }
   } else if (rule.kind === "requireWrapper") {
@@ -584,8 +686,8 @@ function ruleViolations(compiled: CompiledRule, relPath: string, facts: FileFact
   return found;
 }
 
-function violationsOfFacts(compiled: readonly CompiledRule[], relPath: string, facts: FileFacts, previous?: FileFacts): InvariantViolation[] {
-  return compiled.filter((item) => item.in(relPath)).flatMap((item) => ruleViolations(item, relPath, facts, previous));
+function violationsOfFacts(compiled: readonly CompiledRule[], relPath: string, facts: FileFacts, previous?: FileFacts, semanticIndex?: SemanticIndex): InvariantViolation[] {
+  return compiled.filter((item) => item.in(relPath)).flatMap((item) => ruleViolations(item, relPath, facts, previous, semanticIndex));
 }
 
 /** Whether any rule's `in` covers the file, by path alone: the cheap question before reading a file. */
@@ -610,7 +712,7 @@ export function evaluateInvariants(
   // Rules are about code. A document may quote an import, but it declares nothing.
   if (!hasApplicableRule(rules, relPath)) return [];
   const previous = target.previous === undefined ? undefined : factsOf(relPath, target.previous, compiled, knownFiles);
-  const now = violationsOfFacts(compiled, relPath, factsOf(relPath, target.content, compiled, knownFiles), previous);
+  const now = violationsOfFacts(compiled, relPath, factsOf(relPath, target.content, compiled, knownFiles), previous, options.semanticIndex);
   if (previous === undefined) return now;
   const held = new Map<string, number>();
   for (const item of violationsOfFacts(compiled, relPath, previous)) held.set(item.key, (held.get(item.key) ?? 0) + 1);
@@ -641,6 +743,10 @@ export function evaluateWorkspaceInvariants(
   const started = Date.now();
   const knownFiles = () => known;
   const compiled = compileRules(rules);
+  let semanticIndex: SemanticIndex | undefined;
+  if (rules.some((r) => r.kind === "forbidCallInPath" && (r.from || r.receiverType))) {
+    try { semanticIndex = getSemanticIndex(rootDir); } catch { /* AST-only fallback */ }
+  }
   const violations: InvariantViolation[] = [];
   let filesChecked = 0;
   for (const file of options.files ?? [...known]) {
@@ -649,7 +755,7 @@ export function evaluateWorkspaceInvariants(
     const analysis = index.getFileAnalysis(relPath);
     if (!analysis) continue;
     filesChecked += 1;
-    violations.push(...violationsOfFacts(compiled, relPath, factsFromAst(relPath, analysis.content, analysis.ast, compiled, knownFiles)));
+    violations.push(...violationsOfFacts(compiled, relPath, factsFromAst(relPath, analysis.content, analysis.ast, compiled, knownFiles), undefined, semanticIndex));
   }
   return { violations, rules: rules.length, filesChecked, durationMs: Date.now() - started, indexMs };
 }
@@ -664,9 +770,13 @@ export function checkProposedWrites(rootDir: string, writes: readonly ProposedWr
   if (policy.invariants.length === 0 || writes.length === 0) return { violations: [], blocked: false, notes: [] };
   const index = getWorkspaceAstIndex(rootDir);
   const knownFiles = () => new Set(index.getFiles());
+  let semanticIndex: SemanticIndex | undefined;
+  if (policy.invariants.some((r) => r.kind === "forbidCallInPath" && (r.from || r.receiverType))) {
+    try { semanticIndex = getSemanticIndex(rootDir); } catch { /* AST-only fallback */ }
+  }
   const violations = writes.flatMap((write) => evaluateInvariants(policy.invariants, {
     relPath: write.file.replace(/\\/g, "/"), content: write.after, previous: write.before,
-  }, { knownFiles }));
+  }, { knownFiles, ...(semanticIndex ? { semanticIndex } : {}) }));
   if (violations.length === 0) return { violations, blocked: false, notes: [] };
   const where = (item: InvariantViolation): string => `${item.file}${item.line !== undefined ? `:${item.line}` : ""}`;
   const blocked = policy.enforcement === "strict";

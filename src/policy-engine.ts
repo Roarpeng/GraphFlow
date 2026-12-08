@@ -71,7 +71,7 @@ export interface CommandsPolicy {
   denyPatterns?: string[];
 }
 
-export type InvariantKind = "forbidImport" | "requireWrapper" | "forbidCallInPath" | "signatureFreeze";
+export type InvariantKind = "forbidImport" | "requireWrapper" | "forbidCallInPath" | "signatureFreeze" | "forbidExport";
 
 /**
  * One architecture invariant (M6): a team rule such as "controllers do not import the
@@ -90,8 +90,12 @@ export interface InvariantRule {
   call?: string;
   /** `requireWrapper`: the only module the call may come from. */
   wrapper?: string;
-  /** `signatureFreeze`: the symbol whose parameter list is frozen. */
+  /** `forbidCallInPath` (optional): semantic receiver class/type name (e.g. "PrismaClient") so unrelated same-named methods do not false-positive. */
+  receiverType?: string;
+  /** `signatureFreeze` / `forbidExport`: the symbol name. */
   symbol?: string;
+  /** `forbidExport`: regex pattern matched against exported symbol names (e.g. "^_|Internal$"). */
+  pattern?: string;
   /** `signatureFreeze`: the frozen parameter names. The base-branch (or pre-edit) declaration when omitted. */
   params?: string[];
   /** Shown with every violation. A sentence derived from the rule when omitted. */
@@ -238,18 +242,20 @@ const MAX_INVARIANT_ID_LENGTH = 100;
 const MAX_INVARIANT_MESSAGE_LENGTH = 500;
 /** Letters, digits, `_` and `-`: the rule id becomes a SARIF rule id, where other characters are not portable. */
 const INVARIANT_ID_PATTERN = /^[A-Za-z][A-Za-z0-9_-]*$/;
-const INVARIANT_KINDS: readonly InvariantKind[] = ["forbidImport", "requireWrapper", "forbidCallInPath", "signatureFreeze"];
+const INVARIANT_KINDS: readonly InvariantKind[] = ["forbidImport", "requireWrapper", "forbidCallInPath", "signatureFreeze", "forbidExport"];
 const INVARIANT_KEYS: Record<InvariantKind, readonly string[]> = {
   forbidImport: ["id", "kind", "in", "from", "message"],
-  forbidCallInPath: ["id", "kind", "in", "call", "from", "message"],
+  forbidCallInPath: ["id", "kind", "in", "call", "from", "receiverType", "message"],
   requireWrapper: ["id", "kind", "in", "call", "wrapper", "message"],
   signatureFreeze: ["id", "kind", "in", "symbol", "params", "message"],
+  forbidExport: ["id", "kind", "in", "symbol", "pattern", "message"],
 };
 const INVARIANT_REQUIRED: Record<InvariantKind, readonly (keyof InvariantRule)[]> = {
   forbidImport: ["id", "in", "from"],
   forbidCallInPath: ["id", "in", "call"],
   requireWrapper: ["id", "in", "call", "wrapper"],
   signatureFreeze: ["id", "in", "symbol"],
+  forbidExport: ["id", "in"],
 };
 
 function readText(value: unknown, where: string, max: number, errors: string[]): string | undefined {
@@ -312,6 +318,28 @@ function parseInvariants(raw: unknown, errors: string[]): InvariantRule[] {
     }
     if (kind === "forbidCallInPath" || kind === "requireWrapper") draft.call = readCallName(entry.call, `${where}.call`, errors);
     if (kind === "requireWrapper") draft.wrapper = readText(entry.wrapper, `${where}.wrapper`, MAX_PATTERN_LENGTH, errors);
+    if (kind === "forbidCallInPath" && entry.receiverType !== undefined) {
+      draft.receiverType = readText(entry.receiverType, `${where}.receiverType`, 200, errors);
+    }
+    if (kind === "forbidExport") {
+      if (entry.symbol !== undefined) {
+        draft.symbol = readText(entry.symbol, `${where}.symbol`, 200, errors);
+      }
+      if (entry.pattern !== undefined) {
+        const pat = readText(entry.pattern, `${where}.pattern`, MAX_PATTERN_LENGTH, errors);
+        if (pat !== undefined) {
+          try {
+            new RegExp(pat);
+            draft.pattern = pat;
+          } catch {
+            errors.push(`${where}.pattern is not a valid regular expression`);
+          }
+        }
+      }
+      if (entry.symbol === undefined && entry.pattern === undefined) {
+        errors.push(`${where} (forbidExport) requires either "symbol" or "pattern"`);
+      }
+    }
     if (kind === "signatureFreeze") {
       draft.symbol = readText(entry.symbol, `${where}.symbol`, 200, errors);
       if (entry.params !== undefined) {
@@ -329,7 +357,9 @@ function parseInvariants(raw: unknown, errors: string[]): InvariantRule[] {
       ...(draft.from !== undefined ? { from: draft.from } : {}),
       ...(draft.call !== undefined ? { call: draft.call } : {}),
       ...(draft.wrapper !== undefined ? { wrapper: draft.wrapper } : {}),
+      ...(draft.receiverType !== undefined ? { receiverType: draft.receiverType } : {}),
       ...(draft.symbol !== undefined ? { symbol: draft.symbol } : {}),
+      ...(draft.pattern !== undefined ? { pattern: draft.pattern } : {}),
       ...(draft.params !== undefined ? { params: draft.params } : {}),
       ...(draft.message !== undefined ? { message: draft.message } : {}),
     });

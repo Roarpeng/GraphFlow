@@ -22,6 +22,8 @@ import { canonicalJson } from "./evidence-ledger.js";
 import { contentSha256 } from "./edit-transaction.js";
 import { extensionRuleId, registeredGateExtensions, type GateExtensionFinding } from "./gate-extension.js";
 import { evaluateInvariants, hasApplicableRule } from "./invariants.js";
+import { getSemanticIndex, type SemanticIndex } from "./semantic-index.js";
+import { buildHandoffCapsule, hasActionableHandoffSignal } from "./session-bus.js";
 import { governanceOf } from "./policy-gate.js";
 import {
   effectiveCountTier,
@@ -152,6 +154,14 @@ export interface PrVerificationReport {
   /** Names of the extensions that took part, in registration order. */
   extensions: string[];
   findings: PrFinding[];
+  /** Privacy-safe Cross-Agent Session Bus summary attached when active branch session state exists. */
+  handoff?: {
+    branch: string;
+    lastAgent?: string;
+    goal?: string;
+    decisions: string[];
+    unresolvedDeadEnds: string[];
+  };
   index: { files: number; fingerprint: string };
   graphflowVersion: string;
   /** sha256 of the canonical report without this field; recompute it to detect edits of the artifact. */
@@ -587,6 +597,10 @@ export function verifyPullRequest(rootDir: string, options: VerifyPrOptions): Pr
     let introducedCount = 0;
     let preExistingCount = 0;
     if (policy.invariants.length > 0) {
+      let semanticIndex: SemanticIndex | undefined;
+      if (policy.invariants.some((r) => r.kind === "forbidCallInPath" && (r.from || r.receiverType))) {
+        try { semanticIndex = getSemanticIndex(rootDir); } catch { /* AST-only fallback */ }
+      }
       for (const file of sourceFiles.slice(0, MAX_INVARIANT_FILES)) {
         const analysis = index.getFileAnalysis(file);
         if (!analysis || !hasApplicableRule(policy.invariants, file)) continue;
@@ -594,7 +608,7 @@ export function verifyPullRequest(rootDir: string, options: VerifyPrOptions): Pr
         filesChecked += 1;
         const violations = evaluateInvariants(policy.invariants, {
           relPath: file, content: analysis.content, ...(baseContent !== undefined ? { previous: baseContent } : {}),
-        }, { all: true, knownFiles: () => knownFiles });
+        }, { all: true, knownFiles: () => knownFiles, ...(semanticIndex ? { semanticIndex } : {}) });
         for (const item of violations) {
           if (item.introduced) introducedCount += 1;
           else preExistingCount += 1;
@@ -673,6 +687,25 @@ export function verifyPullRequest(rootDir: string, options: VerifyPrOptions): Pr
       enforcement: policy.enforcement, policySource: state.status === "loaded" ? "base-branch" : "missing", policyHash: state.policyHash,
       countTier: effectiveCountTier(policy),
       changedFiles, sourceFiles, blastRadius, tests, policyChange, invariants, extensions: extensionNames, findings,
+      ...(() => {
+        try {
+          const cap = buildHandoffCapsule(rootDir, { includeBlastRadius: false });
+          if (hasActionableHandoffSignal(cap) && (cap.goal || cap.decisions.length > 0 || cap.unresolvedDeadEnds.length > 0)) {
+            return {
+              handoff: {
+                branch: cap.branch,
+                ...(cap.lastAgent ? { lastAgent: cap.lastAgent.agentId } : {}),
+                ...(cap.goal ? { goal: cap.goal } : {}),
+                decisions: cap.decisions.slice(-4).map((d) => d.summary),
+                unresolvedDeadEnds: cap.unresolvedDeadEnds.slice(-3).map((d) => `${d.id}: ${d.summary}`),
+              },
+            };
+          }
+        } catch {
+          // non-fatal
+        }
+        return {};
+      })(),
       index: { files: index.getFiles().length, fingerprint: `sha256:${contentSha256([...index.getFiles()].sort().join("\n"))}` },
       graphflowVersion: PACKAGE_VERSION, at: new Date().toISOString(),
     });
@@ -743,6 +776,17 @@ export function formatPrCard(report: PrVerificationReport): string {
       lines.push(`| ${MARK[finding.severity]} ${finding.severity}${finding.blocks ? " **blocking**" : ""} | ${cell(ruleLabel(finding))} | \`${cell(locationOf(finding))}\` | ${cell(finding.message)} |`);
     }
     if (report.findings.length > 50) lines.push(`| … | | | ${report.findings.length - 50} more in the SARIF and JSON artifacts |`);
+  }
+  if (report.handoff) {
+    lines.push("", "### Cross-Agent Session Context", "");
+    if (report.handoff.goal) lines.push(`- **Goal:** ${cell(report.handoff.goal)}`);
+    if (report.handoff.lastAgent) lines.push(`- **Last Agent:** \`${cell(report.handoff.lastAgent)}\``);
+    if (report.handoff.decisions.length > 0) {
+      lines.push(`- **Decisions:** ${report.handoff.decisions.map((d) => cell(d)).join(" · ")}`);
+    }
+    if (report.handoff.unresolvedDeadEnds.length > 0) {
+      lines.push(`- **Unresolved Dead-Ends:** ${report.handoff.unresolvedDeadEnds.map((d) => cell(d)).join(" · ")}`);
+    }
   }
   lines.push("",
     `[![Verified by GraphFlow](https://img.shields.io/badge/Verified%20by-GraphFlow-2f6fed)](https://github.com/Roarpeng/GraphFlow)`,

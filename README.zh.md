@@ -7,10 +7,11 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
 [![VS Code Marketplace](https://img.shields.io/badge/VS%20Code-roarpeng.graphflow-blue)](https://marketplace.visualstudio.com/items?itemName=roarpeng.graphflow)
 
-**面向编码 agent 的省 Token 外科手术引擎。** 当前 package 版本为 v4.0.0。仍只提供四个确定性 MCP 工具，全部本地运行；4.0 在 3.x 引擎之上加入了本地安全升级与变更门禁。
+**面向 AI 编码时代的确定性变更门禁与跨 Agent 会话总线。** 当前 package 版本为 v4.0.0。仍只提供四个确定性 MCP 工具，全部本地运行；4.0 在 3.x 引擎之上加入了本地安全升级与变更门禁。
 
 ## 4.0.0 的新内容
 
+- **跨 Agent 会话总线（Session Bus）。** 分支隔离的双层状态机（实时确定性事实 + 决策与避坑记忆），通过原生 `PreToolUse`/`PostToolUse` 自动捕获、新会话首轮无感尾部唤醒（零破坏 KV Cache）、多 Worktree 并行符号冲突预警，以及可移植的 `graphflow handoff` 交接胶囊。
 - **变更门禁。** 一个受版本管理的策略文件，把每次 `gf_edit`、`gf_exec`、`gf_macro` 调用变成唯一裁决：`ALLOW`、`WARN`、`ELICIT`（由人确认）或 `BLOCK`。
 - **架构不变量即数据。** `forbidImport`、`forbidCallInPath`、`requireWrapper`、`signatureFreeze`，对照 AST 检查，只计一次改动引入的东西。
 - **PR 验证。** `graphflow verify-pr` 从 diff 重建这次改动，并用基分支的策略裁决；为 CI 输出 SARIF 报告和一份证明。
@@ -92,7 +93,8 @@ Marketplace / Open VSX 搜索 "GraphFlow"（`roarpeng.graphflow`）——预构�
 | `graphflow audit-repo [--days N] [--mine-rules]` | 离线变更风险报告（热点、经常一起改的文件、没有测试的文件）；`--mine-rules` 从修复提交和共变对里给出候选不变量——只是建议，不写任何东西 |
 | `graphflow recover` / `graphflow rollback --last \| <transaction-id>` | 完成一次被崩溃打断的编辑事务 / 撤销一次已提交的 |
 | `graphflow hook <pre-tool\|post-tool\|user-prompt> [--protocol generic\|cursor\|gemini]` | 宿主钩子拦截入口（内部） |
-| `graphflow graph` / `graphflow brief` | 知识图谱 HTML 导出 / 跨 agent 交接简报 |
+| `graphflow handoff <show\|checkpoint\|dead-end\|agents\|export\|import\|clear>` | 跨 Agent 会话总线：查看/记录目标与决策、登记避坑死胡同、查看多 Worktree 活跃代理、导出/导入零源码泄露交接胶囊 |
+| `graphflow graph` / `graphflow brief` | 知识图谱 HTML 导出 / 跨 agent 交接简报（已接入会话总线） |
 | `graphflow doctor parsers [--strict]` / `graphflow parsers` | tree-sitter 引擎诊断（`--strict` 无真 AST 时非零退出） |
 | `graphflow version \| help` | 版本 / 用法 |
 

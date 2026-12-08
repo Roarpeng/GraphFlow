@@ -1,0 +1,156 @@
+name: "GraphFlow Deterministic Change Gate"
+description: "Verify pull requests against the base-branch repository policy, semantic architecture invariants, proven blast radius, and affected tests — outputting SARIF and a sticky PR review card."
+author: "Roarpeng"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  base-ref:
+    description: "Git ref of the base branch (default: origin/${{ github.base_ref }} or HEAD~1)"
+    required: false
+    default: ""
+  head-ref:
+    description: "Git ref of the head commit (default: HEAD)"
+    required: false
+    default: "HEAD"
+  run-tests:
+    description: "Execute affected tests routed from the PR diff"
+    required: false
+    default: "false"
+  graphflow-version:
+    description: "Version of @roarpeng/graphflow to run (default: latest)"
+    required: false
+    default: "latest"
+  sarif-file:
+    description: "Path to write the SARIF 2.1.0 report"
+    required: false
+    default: "graphflow-pr.sarif"
+  attestation-file:
+    description: "Path to write the JSON attestation report"
+    required: false
+    default: "graphflow-pr.json"
+  upload-sarif:
+    description: "Upload SARIF report to GitHub Code Scanning (requires security-events: write)"
+    required: false
+    default: "false"
+  comment-pr:
+    description: "Post or update a sticky PR comment with the GraphFlow PR verification card (requires pull-requests: write)"
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token used to post the sticky PR comment"
+    required: false
+    default: "${{ github.token }}"
+
+outputs:
+  verdict:
+    description: "PASS, FAIL, or CONFIG_ERROR"
+    value: ${{ steps.verify.outputs.verdict }}
+  sarif-file:
+    description: "Path to the generated SARIF 2.1.0 file"
+    value: ${{ inputs.sarif-file }}
+  attestation-file:
+    description: "Path to the generated JSON attestation file"
+    value: ${{ inputs.attestation-file }}
+  blast-radius:
+    description: "Total call sites in blast radius"
+    value: ${{ steps.verify.outputs.blast_radius }}
+  invariant-violations:
+    description: "Number of newly introduced architecture invariant violations"
+    value: ${{ steps.verify.outputs.invariant_violations }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: "20"
+
+    - name: Run GraphFlow PR Verification
+      id: verify
+      shell: bash
+      env:
+        GF_BASE_REF: ${{ inputs.base-ref }}
+        GF_HEAD_REF: ${{ inputs.head-ref }}
+        GF_RUN_TESTS: ${{ inputs.run-tests }}
+        GF_VERSION: ${{ inputs.graphflow-version }}
+        GF_SARIF: ${{ inputs.sarif-file }}
+        GF_JSON: ${{ inputs.attestation-file }}
+        GITHUB_BASE_REF: ${{ github.base_ref }}
+      run: |
+        set +e
+        BASE_REF="$GF_BASE_REF"
+        if [ -z "$BASE_REF" ]; then
+          if [ -n "$GITHUB_BASE_REF" ]; then
+            BASE_REF="origin/$GITHUB_BASE_REF"
+          else
+            BASE_REF="HEAD~1"
+          fi
+        fi
+
+        ARGS=(verify-pr --base "$BASE_REF" --head "$GF_HEAD_REF" --format md --out-sarif "$GF_SARIF" --out-json "$GF_JSON")
+        if [ "$GF_RUN_TESTS" = "true" ]; then
+          ARGS+=(--run-tests)
+        fi
+
+        if [ -f "./dist/cli.js" ]; then
+          node ./dist/cli.js "${ARGS[@]}" > graphflow-pr-card.md
+          EXIT_CODE=$?
+        else
+          npx --yes "@roarpeng/graphflow@${GF_VERSION}" "${ARGS[@]}" > graphflow-pr-card.md
+          EXIT_CODE=$?
+        fi
+
+        cat graphflow-pr-card.md >> "$GITHUB_STEP_SUMMARY" || true
+
+        if [ -f "$GF_JSON" ]; then
+          VERDICT=$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.status||"CONFIG_ERROR")' "$GF_JSON")
+          BLAST=$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.blastRadius?.totalCallSites??0)' "$GF_JSON")
+          INVS=$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.invariants?.introduced??0)' "$GF_JSON")
+        else
+          VERDICT="CONFIG_ERROR"
+          BLAST="0"
+          INVS="0"
+        fi
+
+        echo "verdict=$VERDICT" >> "$GITHUB_OUTPUT"
+        echo "blast_radius=$BLAST" >> "$GITHUB_OUTPUT"
+        echo "invariant_violations=$INVS" >> "$GITHUB_OUTPUT"
+        echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+        exit 0
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: inputs.upload-sarif == 'true' && hashFiles(inputs.sarif-file) != ''
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+
+    - name: Post or Update Sticky PR Comment
+      if: inputs.comment-pr == 'true' && github.event_name == 'pull_request' && hashFiles('graphflow-pr-card.md') != ''
+      uses: actions/github-script@v7
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const fs = require("fs");
+          const marker = "<!-- graphflow-verify-pr-card -->";
+          const body = `${marker}\n${fs.readFileSync("graphflow-pr-card.md", "utf8")}`;
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+          const { data: comments } = await github.rest.issues.listComments({ owner, repo, issue_number, per_page: 100 });
+          const existing = comments.find((c) => c.body && c.body.includes(marker));
+          if (existing) {
+            await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+          } else {
+            await github.rest.issues.createComment({ owner, repo, issue_number, body });
+          }
+
+    - name: Enforce Gate Exit Code
+      shell: bash
+      run: |
+        EXIT_CODE="${{ steps.verify.outputs.exit_code }}"
+        if [ "$EXIT_CODE" != "0" ]; then
+          echo "GraphFlow change gate exited with code $EXIT_CODE (verdict=${{ steps.verify.outputs.verdict }})"
+          exit "$EXIT_CODE"
+        fi

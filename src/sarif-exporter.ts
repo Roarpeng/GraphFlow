@@ -128,9 +128,10 @@ interface SarifRule {
 export function describeInvariant(rule: InvariantRule): string {
   switch (rule.kind) {
     case "forbidImport": return `Files matching "${rule.in}" do not import "${rule.from}".`;
-    case "forbidCallInPath": return `Files matching "${rule.in}" do not call "${rule.call}"${rule.from ? ` from "${rule.from}"` : ""}.`;
+    case "forbidCallInPath": return `Files matching "${rule.in}" do not call "${rule.receiverType ? `${rule.receiverType}.${rule.call}` : rule.call}"${rule.from ? ` from "${rule.from}"` : ""}.`;
     case "requireWrapper": return `In files matching "${rule.in}", "${rule.call}" is only called through "${rule.wrapper}".`;
     case "signatureFreeze": return `"${rule.symbol}", declared in files matching "${rule.in}", keeps its parameter names.` + (rule.params ? ` Frozen: (${rule.params.join(", ")}).` : " The base branch's declaration is the reference.");
+    case "forbidExport": return `Files matching "${rule.in}" do not export ${rule.symbol ? `"${rule.symbol}"` : `symbols matching /${rule.pattern}/`}.`;
   }
 }
 

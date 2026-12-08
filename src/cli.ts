@@ -3,7 +3,7 @@
  * GraphFlow 3.1 — Pure Token-First Surgical CLI (`src/cli.ts`)
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import {
@@ -36,6 +36,21 @@ import {
   runTask,
 } from "./task-reflector.js";
 import { isTreeSitterAvailable } from "./tree-sitter-engine.js";
+import {
+  bootstrapRepositoryImmuneSystem,
+  immunizeRepository,
+} from "./immune-system.js";
+import {
+  buildHandoffCapsule,
+  clearBranchSessionState,
+  exportHandoffCapsule,
+  formatHandoffCapsuleText,
+  harvestTranscriptIntent,
+  importHandoffCapsule,
+  listActiveAgentLeases,
+  recordSessionCheckpoint,
+  recordSessionDeadEnd,
+} from "./session-bus.js";
 
 const requireFromCli = createRequire(__filename);
 
@@ -610,6 +625,18 @@ async function main(): Promise<void> {
       process.stdout.write(`${JSON.stringify(res.hookProtocolOutput)}\n`);
       return;
     }
+    if (sub === "session-end" || sub === "SessionEnd" || sub === "pre-compact" || sub === "PreCompact") {
+      const transcriptPath =
+        typeof payload.transcript_path === "string" ? payload.transcript_path.trim() : "";
+      const sessionId = typeof payload.session_id === "string" ? payload.session_id : undefined;
+      if (transcriptPath) {
+        harvestTranscriptIntent(hookRoot, transcriptPath, {
+          ...(sessionId ? { sessionId } : {}),
+        });
+      }
+      process.stdout.write(`${JSON.stringify({ decision: "allow" })}\n`);
+      return;
+    }
     if (sub === "user-prompt" || sub === "UserPromptSubmit" || sub === "prompt" || sub === "BeforeAgent") {
       // Prompt Reflex: hosts spell the prompt field differently (prompt /
       // user_prompt / input); --protocol picks the host's stdout dialect.
@@ -959,6 +986,229 @@ async function main(): Promise<void> {
   if (cmd === "brief") {
     const res = executeV3ToolCall("gf_macro", { action: "brief", rootDir }, rootDir);
     console.log(res.content[0]?.text ?? "");
+    return;
+  }
+
+  if (cmd === "init") {
+    const effectiveRoot = readFlag(rest, "--root") ?? rootDir;
+    const strict = rest.includes("--strict");
+    const withCi = rest.includes("--ci") || rest.includes("--all");
+    const withGitHook = rest.includes("--git-hook") || rest.includes("--all");
+    const dryRun = rest.includes("--dry-run");
+    const daysRaw = readFlag(rest, "--days");
+    const days = daysRaw ? Number.parseInt(daysRaw, 10) : undefined;
+    const report = bootstrapRepositoryImmuneSystem(effectiveRoot, {
+      strict,
+      withCi,
+      withGitHook,
+      dryRun,
+      ...(days !== undefined && Number.isFinite(days) ? { days } : {}),
+    });
+    if (rest.includes("--json")) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    console.log(
+      `${dryRun ? "DRY-RUN" : "OK"} [immune-init] policy=${report.policyPath} ` +
+        `enforcement=${report.policy.enforcement} antibodies=${report.acceptedAntibodies.length} ` +
+        `skippedDirty=${report.skippedAntibodies.length}` +
+        (report.ciWorkflowPath ? ` ci=${report.ciWorkflowPath}` : "") +
+        (report.gitHookPath ? ` gitHook=${report.gitHookPath}` : "")
+    );
+    for (const ab of report.acceptedAntibodies) {
+      console.log(`  + [${ab.rule.id}] (${ab.rule.kind}, ${ab.source}) — ${ab.reason}`);
+    }
+    for (const ab of report.skippedAntibodies) {
+      console.log(`  ~ SKIPPED [${ab.rule.id}] (${ab.existingViolations} existing violation(s)) — ${ab.reason}`);
+    }
+    return;
+  }
+
+  if (cmd === "immunize") {
+    const effectiveRoot = readFlag(rest, "--root") ?? rootDir;
+    const apply = rest.includes("--apply");
+    const daysRaw = readFlag(rest, "--days");
+    const days = daysRaw ? Number.parseInt(daysRaw, 10) : undefined;
+    const minRaw = readFlag(rest, "--min-evidence");
+    const minEvidence = minRaw ? Number.parseInt(minRaw, 10) : undefined;
+    const report = immunizeRepository(effectiveRoot, {
+      apply,
+      ...(days !== undefined && Number.isFinite(days) ? { days } : {}),
+      ...(minEvidence !== undefined && Number.isFinite(minEvidence) ? { minEvidence } : {}),
+    });
+    if (rest.includes("--json")) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    console.log(
+      `${report.applied ? "APPLIED" : "PREVIEW"} [immunize] newAntibodies=${report.addedAntibodies.length} ` +
+        `skippedExisting=${report.skippedExisting} skippedDirty=${report.skippedDirty.length} ` +
+        `deadEndHints=${report.deadEndHints.length}`
+    );
+    for (const ab of report.addedAntibodies) {
+      console.log(`  + [${ab.rule.id}] (${ab.rule.kind}) — ${ab.reason}`);
+    }
+    for (const hint of report.deadEndHints) {
+      console.log(`  ! DEAD-END HINT: ${hint}`);
+    }
+    return;
+  }
+
+  if (cmd === "handoff") {
+    const sub = rest[0] && !rest[0].startsWith("-") ? rest[0] : "show";
+    const subArgs = rest[0] && !rest[0].startsWith("-") ? rest.slice(1) : rest;
+    const effectiveRoot = readFlag(subArgs, "--root") ?? rootDir;
+
+    if (sub === "show") {
+      const asJson = subArgs.includes("--json");
+      const maxTokensRaw = readFlag(subArgs, "--max-tokens");
+      const maxTokens = maxTokensRaw ? Number.parseInt(maxTokensRaw, 10) : undefined;
+      const capsule = buildHandoffCapsule(effectiveRoot);
+      if (asJson) {
+        console.log(JSON.stringify(capsule, null, 2));
+      } else {
+        console.log(
+          formatHandoffCapsuleText(capsule, {
+            ...(maxTokens !== undefined && Number.isFinite(maxTokens) ? { maxTokens } : {}),
+            wrapTag: subArgs.includes("--xml"),
+          })
+        );
+      }
+      return;
+    }
+
+    if (sub === "checkpoint") {
+      const goal = readFlag(subArgs, "--goal");
+      const decision = readFlag(subArgs, "--decision");
+      const rationale = readFlag(subArgs, "--rationale");
+      const nextAction = readFlag(subArgs, "--next");
+      const agentId = readFlag(subArgs, "--agent");
+      const filesRaw = readFlag(subArgs, "--files");
+      const files = filesRaw ? filesRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+      const state = recordSessionCheckpoint(effectiveRoot, {
+        ...(goal ? { goal } : {}),
+        ...(decision ? { decision } : {}),
+        ...(rationale ? { rationale } : {}),
+        ...(nextAction ? { nextAction } : {}),
+        ...(agentId ? { agentId } : {}),
+        ...(files ? { files } : {}),
+      });
+      console.log(
+        `OK [handoff-checkpoint] branch=${state.branch} rev=${state.stateVersion} ` +
+          `decisions=${state.decisions.length} deadEnds=${state.deadEnds.filter((d) => !d.resolved).length}`
+      );
+      return;
+    }
+
+    if (sub === "dead-end") {
+      const summary = readFlag(subArgs, "--summary");
+      if (!summary) {
+        console.error("ERR [missing-summary] Usage: graphflow handoff dead-end --summary \"...\" [--cmd \"...\"] [--error \"...\"] [--files a.ts,b.ts]");
+        process.exitCode = 1;
+        return;
+      }
+      const command = readFlag(subArgs, "--cmd");
+      const errorSnippet = readFlag(subArgs, "--error");
+      const agentId = readFlag(subArgs, "--agent");
+      const filesRaw = readFlag(subArgs, "--files");
+      const files = filesRaw ? filesRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+      const { deadEnd, state } = recordSessionDeadEnd(effectiveRoot, {
+        summary,
+        ...(command ? { command } : {}),
+        ...(errorSnippet ? { errorSnippet } : {}),
+        ...(agentId ? { agentId } : {}),
+        ...(files ? { files } : {}),
+      });
+      console.log(
+        `OK [handoff-dead-end] id=${deadEnd.id} attempts=${deadEnd.attempts} branch=${state.branch} rev=${state.stateVersion}`
+      );
+      return;
+    }
+
+    if (sub === "agents") {
+      const leases = listActiveAgentLeases(effectiveRoot);
+      if (subArgs.includes("--json")) {
+        console.log(JSON.stringify(leases, null, 2));
+        return;
+      }
+      if (leases.length === 0) {
+        console.log("No active agent leases on this repository.");
+        return;
+      }
+      for (const lease of leases) {
+        console.log(
+          `- ${lease.agentId}@${lease.branch} (session=${lease.sessionId}, worktree=${lease.worktree}) ` +
+            `files=[${lease.files.join(", ")}] expires=${lease.expiresAt}`
+        );
+      }
+      return;
+    }
+
+    if (sub === "export") {
+      const fmtRaw = readFlag(subArgs, "--format");
+      const format = fmtRaw === "json" ? "json" : "md";
+      const outPath = readFlag(subArgs, "--out");
+      const output = exportHandoffCapsule(effectiveRoot, format);
+      if (outPath) {
+        writeFileSync(outPath, output, "utf8");
+        console.log(`OK [handoff-exported] format=${format} -> ${outPath}`);
+      } else {
+        process.stdout.write(output);
+      }
+      return;
+    }
+
+    if (sub === "import") {
+      const sourcePath = subArgs.find((a) => !a.startsWith("-"));
+      if (!sourcePath) {
+        console.error("ERR [missing-file] Usage: graphflow handoff import <capsule.json | ->");
+        process.exitCode = 1;
+        return;
+      }
+      const raw = sourcePath === "-" ? readFileSync(0, "utf8") : readFileSync(sourcePath, "utf8");
+      const res = importHandoffCapsule(effectiveRoot, raw);
+      if (!res.ok) {
+        console.error(`ERR [handoff-import] ${res.error}`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(
+        `OK [handoff-imported] branch=${res.state.branch} rev=${res.state.stateVersion} ` +
+          `decisions+${res.importedDecisions} deadEnds+${res.importedDeadEnds}`
+      );
+      return;
+    }
+
+    if (sub === "harvest") {
+      const transcriptPath = subArgs.find((a) => !a.startsWith("-"));
+      if (!transcriptPath) {
+        console.error("ERR [missing-transcript] Usage: graphflow handoff harvest <transcript.jsonl> [--agent <id>]");
+        process.exitCode = 1;
+        return;
+      }
+      const agentId = readFlag(subArgs, "--agent");
+      const res = harvestTranscriptIntent(effectiveRoot, transcriptPath, {
+        ...(agentId ? { agentId } : {}),
+      });
+      if (!res.ok) {
+        console.error(`ERR [handoff-harvest] ${res.error}`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(
+        `OK [handoff-harvested] messages=${res.messagesScanned} updatedGoal=${res.updatedGoal} decisions+${res.addedDecisions}`
+      );
+      return;
+    }
+
+    if (sub === "clear") {
+      clearBranchSessionState(effectiveRoot);
+      console.log("OK [handoff-cleared] Current branch session bus state cleared.");
+      return;
+    }
+
+    console.error(`ERR [unknown-handoff-subcommand] ${sub}. Expected: show | checkpoint | dead-end | agents | export | import | clear`);
+    process.exitCode = 1;
     return;
   }
 

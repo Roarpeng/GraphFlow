@@ -44,6 +44,8 @@ export const BRANCH_SCOPED_ENTRIES: readonly string[] = [
   "name-index.json",
   "graph-shards.json",
   "doc-links",
+  "session-bus.json",
+  "session-events.jsonl",
 ];
 
 const GRAPHFLOW_DIR = ".graphflow";

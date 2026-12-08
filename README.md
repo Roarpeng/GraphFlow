@@ -11,6 +11,7 @@
 
 ## What's new in 4.0.0
 
+- **Cross-Agent Session Bus.** Branch-scoped dual-layer state (deterministic live facts + intent & dead-end memory), automatic native `PreToolUse`/`PostToolUse` capture, ADR-002-safe first-turn auto-wakeup, multi-worktree parallel conflict warnings, and portable `graphflow handoff` capsules.
 - **Change gate.** A tracked policy file turns every `gf_edit`, `gf_exec` and `gf_macro` call into one verdict: `ALLOW`, `WARN`, `ELICIT` (a human confirms) or `BLOCK`.
 - **Architecture invariants as data.** `forbidImport`, `forbidCallInPath`, `requireWrapper` and `signatureFreeze`, checked against the AST. Only what a change introduces counts.
 - **PR verification.** `graphflow verify-pr` rebuilds the change from the diff and judges it with the base-branch policy; it writes a SARIF report and an attestation for CI.
