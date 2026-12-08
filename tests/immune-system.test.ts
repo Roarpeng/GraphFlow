@@ -176,4 +176,52 @@ test("immunizeRepository compiles Git fix commits and Session Bus dead-ends into
   }
 });
 
+// 4. `graphflow init` is the immune bootstrap. It used to be a second name of the agent installer,
+//    whose handler comes first and always returns, so the bootstrap could not be reached.
+test("graphflow init runs the immune bootstrap from the command line, not the agent installer", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gf-immune-cli-init-"));
+  // A sandbox home. Should this command ever reach the installer again, it writes here, not into
+  // the agent profiles of whoever runs the tests.
+  const home = mkdtempSync(join(tmpdir(), "gf-immune-cli-home-"));
+  try {
+    git(dir, ["init", "-q"]);
+    mkdirSync(join(dir, "src"), { recursive: true });
+    mkdirSync(join(dir, "tests"), { recursive: true });
+    writeFileSync(join(dir, "src", "index.ts"), `export function runApp(): number { return 1; }\n`, "utf8");
+    writeFileSync(join(dir, "tests", "app.test.ts"), `import { runApp } from "../src/index.js";\nvoid runApp();\n`, "utf8");
+
+    // Node runs the CLI entry point from an argument vector: no shell, and the home directories
+    // the installer reads point into the sandbox.
+    const cliArgs = ["--import", tsxLoader, cliScript, "init", "--dry-run", "--json", "--root", dir];
+    const cliEnv = {
+      ...process.env,
+      HOME: home,
+      USERPROFILE: home,
+      APPDATA: join(home, "AppData", "Roaming"),
+      LOCALAPPDATA: join(home, "AppData", "Local"),
+      DSH_HOME: join(home, ".dsh"),
+      KIMI_CODE_HOME: join(home, "kimi-home"),
+    };
+    const stdout = execFileSync("node", cliArgs, {
+      cwd: dir,
+      encoding: "utf8",
+      timeout: 30_000,
+      shell: false,
+      env: cliEnv,
+    });
+    assert.ok(!stdout.includes("detected agent"), "the installer ran instead:\n" + stdout);
+    const report = JSON.parse(stdout.slice(stdout.indexOf("{")));
+    assert.equal(report.policyWritten, false, "--dry-run writes nothing");
+    assert.equal(report.policy.enforcement, "advisory");
+    assert.ok(
+      report.acceptedAntibodies.some((a: { rule: { id: string } }) => a.rule.id === "no-test-imports-in-src"),
+      "expected the structural antibody, got " + JSON.stringify(report.acceptedAntibodies)
+    );
+    assert.ok(!existsSync(join(dir, "graphflow.policy.json")), "the dry run leaves no policy file");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 console.log(`\nALL ${passed} IMMUNE-SYSTEM TESTS PASSED.`);

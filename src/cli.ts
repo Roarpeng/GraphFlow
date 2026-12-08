@@ -364,8 +364,11 @@ function printUsage(): void {
       "  graphflow task <list|show|record|run|log|harvest> [--step <cmd>] [--log <path>] [--json] [--root <dir>]",
       '  graphflow reflect "<instruction>" [args...] [--json] [--root <dir>]',
       "  graphflow flywheel [--prune] [--ttl-days N] [--root <dir>]",
-      "  graphflow hook <pre-tool|post-tool|user-prompt> [--protocol generic|cursor|gemini] [--deny-exit]",
+      "  graphflow hook <pre-tool|post-tool|user-prompt|session-end|pre-compact> [--protocol generic|cursor|gemini] [--deny-exit]",
       "  graphflow policy [check|explain|invariants] [--file <path>] [--symbol <sym>] [--command <cmd>] [--root <dir>]",
+      "  graphflow init [--strict] [--ci] [--git-hook] [--all] [--dry-run] [--days <n>] [--json] [--root <dir>]",
+      "  graphflow immunize [--apply] [--days <n>] [--min-evidence <n>] [--json] [--root <dir>]",
+      "  graphflow handoff <show|checkpoint|dead-end|agents|export|import|harvest|clear> [options] [--root <dir>]",
       "  graphflow recover [--root <dir>]",
       "  graphflow rollback --last | <transaction-id> [--force] [--root <dir>]",
       "  graphflow verify-ledger [--json] [--root <dir>]",
@@ -396,6 +399,13 @@ function printUsage(): void {
       "  advice only, nothing is written (stdout stays empty when there is no candidate).",
       "  policy invariants: run the policy's invariant rules on the working tree, rule by rule",
       "  (exit 1 = a violation on this tree); a rule may block in CI only after it reads OK on main.",
+      "  init: write graphflow.policy.json from the AST and the fix commits, advisory unless --strict;",
+      "  a candidate rule runs on the working tree first and one it violates is left out.",
+      "  --ci adds .github/workflows/graphflow-gate.yml, --git-hook a pre-push hook, --all both.",
+      "  immunize: turn fix commits into rules and report the dead-ends of the session bus;",
+      "  a preview until --apply.",
+      "  handoff: the session bus of this branch (goal, decisions, dead-ends, agents editing it);",
+      "  the host hooks record to it themselves. GRAPHFLOW_SESSION_HANDOFF=0 switches it off.",
     ].join("\n")
   );
 }
@@ -424,7 +434,8 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (cmd === "install" || cmd === "init") {
+  // `init` is the repository immune system (further down), not a second name for the installer.
+  if (cmd === "install") {
     recordActiveWorkspace(rootDir);
     const includeWorkspace = rest.includes("--workspace") || rest.includes("--all");
     const agentsCsv = readFlag(rest, "--agents");

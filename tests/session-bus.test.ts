@@ -551,5 +551,41 @@ test("zero-manual prompt intent extraction scrubs secrets and SessionEnd harvest
   }
 });
 
+// 11. A session is never handed off what it wrote itself
+test("the session that last wrote the state is not woken with its own stored goal", () => {
+  const dir = makeGitRepo("gf-sb-self-wake-");
+  try {
+    // Turn 1: the user states a task. The hook stores it as the goal of the branch on behalf of
+    // this session; the branch had nothing to hand off before, so the prompt passes through.
+    const p1 = interceptUserPromptSubmit(
+      {
+        prompt: "请帮我启动项目然后把 gateway 的日志发给我看看，顺便检查健康状态",
+        session_id: "sess-self",
+      },
+      { rootDir: dir, sessionId: "sess-self" }
+    );
+    assert.equal(p1.action, "allow");
+    assert.ok(loadBranchSessionState(dir).goal?.includes("gateway"), "turn 1 stores the goal");
+
+    // Turn 2: an unrelated prompt in the SAME session. Its own goal is not a handoff.
+    const p2 = interceptUserPromptSubmit(
+      { prompt: "今天天气怎么样", session_id: "sess-self" },
+      { rootDir: dir, sessionId: "sess-self" }
+    );
+    assert.equal(p2.action, "allow", "a session must not be woken with state it wrote itself");
+    assert.equal(p2.hint, undefined);
+
+    // The handoff is for peers: another session still inherits the goal.
+    const peer = interceptUserPromptSubmit(
+      { prompt: "pick this up", session_id: "sess-peer" },
+      { rootDir: dir, sessionId: "sess-peer" }
+    );
+    assert.equal(peer.action, "hint");
+    assert.ok(peer.hint?.includes("gateway"), "the peer is handed the goal");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 console.log(`\nALL ${passed} SESSION-BUS TESTS PASSED.`);
 

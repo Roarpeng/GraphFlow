@@ -1695,8 +1695,11 @@ export function consumeSessionHandoffHint(
   if (prevWoken && prevWoken.stateVersion >= state.stateVersion) {
     return { stateVersion: state.stateVersion, woken: false };
   }
-  if (prevWoken && state.lastAgent?.sessionId === sessionId) {
-    // Same session kept mutating its own state; no handoff needed.
+  if (state.lastAgent?.sessionId === sessionId) {
+    // This session is the last writer, so there is nothing to hand over: not on a later
+    // turn, and not on the first one either. Gated on `prevWoken`, the first long prompt
+    // of a session, stored as the goal of the branch, came back to that same session as
+    // a handoff hint on its next prompt.
     state.wokenSessions[sessionId] = {
       agentId,
       wokenAt: new Date().toISOString(),
