@@ -17,7 +17,7 @@ import {
 import type { ElicitRequestParams, ElicitResult } from "@modelcontextprotocol/sdk/types.js";
 import { contentSha256, discardEditProposal } from "./edit-transaction.js";
 import { appendToolEvidence, type HumanConfirmation } from "./evidence-ledger.js";
-import { V3_TOOL_DEFINITIONS, executeToolCallWithEscalation, toolSchemaHash, type V3ToolCallResponse } from "./mcp-tools.js";
+import { getActiveToolDefinitions, executeToolCallWithEscalation, toolSchemaHash, type V3ToolCallResponse } from "./mcp-tools.js";
 import { loadPolicy } from "./policy-engine.js";
 import { resolveSmartWorkspaceRoot, type SmartWorkspaceResolveOptions } from "./slicer.js";
 
@@ -127,7 +127,7 @@ const TOOL_GOVERNANCE: Record<string, { annotations: ToolAnnotations; _meta: Too
 };
 
 export function getV3ToolDefinitions(): ToolDefinition[] {
-  return V3_TOOL_DEFINITIONS.map((t) => {
+  return getActiveToolDefinitions().map((t) => {
     const governance = TOOL_GOVERNANCE[t.name];
     return {
       ...t,
@@ -153,7 +153,7 @@ export function getV3ToolDefinitions(): ToolDefinition[] {
  * fields nearly double the per-turn schema tax.
  */
 export function getToolDefinitions(): ToolDefinition[] {
-  return V3_TOOL_DEFINITIONS.map((tool) => ({
+  return getActiveToolDefinitions().map((tool) => ({
     name: tool.name,
     description: tool.description,
     inputSchema: tool.inputSchema,

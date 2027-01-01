@@ -1,3 +1,4 @@
+import { buildPacket, runTransform } from "./v5/engine.js";
 /**
  * GraphFlow 3.1 — Ultra-Lean MCP Tool Surface (`src/mcp-tools.ts`)
  */
@@ -79,7 +80,7 @@ import type { PolicyDecisionKind } from "./policy-engine.js";
 import { escalateReadReferences } from "./lsp-escalation.js";
 
 export interface V3ToolDefinition {
-  name: "gf_read" | "gf_edit" | "gf_exec" | "gf_macro";
+  name: "gf_read" | "gf_edit" | "gf_exec" | "gf_macro" | "gf_packet" | "gf_transform";
   description: string;
   inputSchema: {
     type: "object";
@@ -194,6 +195,44 @@ let cachedToolSchemaHash: string | undefined;
  * sends). Tool descriptions sit in the host's cached prefix, so the digest is pinned
  * by `tests/tool-schema-hash.test.ts` and recorded on every evidence-ledger entry.
  */
+
+export const V5_TOOL_DEFINITIONS: readonly V3ToolDefinition[] = [
+  {
+    name: "gf_packet",
+    description: "Compile task into <=2000-tok IR packet + route + AST primitive schema.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task: { type: "string" },
+        target: { type: "string" },
+        maxTokens: { type: "number" },
+        fullIr: { type: "boolean" },
+        force: { type: "boolean" },
+        rootDir: { type: "string" },
+      },
+      required: ["task"],
+    },
+  },
+  {
+    name: "gf_transform",
+    description: "Apply AST micro-op(s) + contract-guard + verify; returns 1-line PASS or minimal error.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        op: { type: "object" },
+        ops: { type: "array", items: { type: "object" } },
+        candidates: { type: "array" },
+        verifyCmd: { type: "string" },
+        rootDir: { type: "string" },
+      },
+    },
+  },
+];
+
+export function getActiveToolDefinitions(): readonly V3ToolDefinition[] {
+  return process.env.GRAPHFLOW_MCP_PROFILE === "v5" ? V5_TOOL_DEFINITIONS : V3_TOOL_DEFINITIONS;
+}
+
 export function toolSchemaHash(): string {
   if (cachedToolSchemaHash === undefined) {
     cachedToolSchemaHash = `sha256:${contentSha256(JSON.stringify(
@@ -1047,6 +1086,32 @@ export async function executeToolCallWithEscalation(
   name: string, args: Record<string, unknown> = {}, defaultRootDir: string = process.cwd(),
   resolveOpts?: SmartWorkspaceResolveOptions
 ): Promise<V3ToolCallResponse> {
+  if (name === "gf_packet") {
+    const rootDir = resolveSmartWorkspaceRoot(args, defaultRootDir, resolveOpts).rootDir;
+    const task = typeof args.task === "string" ? args.task : "";
+    const target = typeof args.target === "string" ? args.target : undefined;
+    const maxTokens = typeof args.maxTokens === "number" ? args.maxTokens : 2000;
+    const fullIr = args.fullIr === true;
+    const force = args.force === true;
+    const packet = buildPacket(rootDir, task, { ...(target ? { target } : {}), maxTokens, fullIr, force });
+    const text = packet.deduped && packet.dedupMessage ? packet.dedupMessage : JSON.stringify(packet);
+    return {
+      content: [{ type: "text", text }],
+      structuredContent: packet as unknown as Record<string, unknown>,
+    };
+  }
+  if (name === "gf_transform") {
+    const rootDir = resolveSmartWorkspaceRoot(args, defaultRootDir, resolveOpts).rootDir;
+    const payload = args.ops ?? args.op;
+    const verifyCmd = typeof args.verifyCmd === "string" ? args.verifyCmd : undefined;
+    const candidates = Array.isArray(args.candidates) ? args.candidates as any : undefined;
+    const tr = await runTransform(rootDir, payload, verifyCmd, { candidates });
+    const text = tr.ok ? tr.summaryLine : `${tr.summaryLine}\n${tr.errorSlice ?? ""}`.trim();
+    return {
+      content: [{ type: "text", text }],
+      structuredContent: tr as unknown as Record<string, unknown>,
+    };
+  }
   const result = executeV3ToolCall(name, args, defaultRootDir, resolveOpts);
   if (name !== "gf_read" || args.lsp === false || (args.detail !== undefined && args.detail !== "closure") ||
       args.maxOutputTokens !== undefined || !Array.isArray(args.targets) || args.targets.length !== 1 ||

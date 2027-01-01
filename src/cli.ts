@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { runV5Cli } from "./v5/solve-cli.js";
 /**
  * GraphFlow 3.1 — Pure Token-First Surgical CLI (`src/cli.ts`)
  */
@@ -415,6 +416,12 @@ async function main(): Promise<void> {
   const cmd = argv[0]?.trim() ?? "help";
   const rest = argv.slice(1);
   const rootDir = readFlag(rest, "--root") ?? process.cwd();
+
+  if (cmd === "v5") {
+    const code = await runV5Cli(argv.slice(1));
+    process.exitCode = code;
+    return;
+  }
 
   if (cmd === "version" || cmd === "--version" || cmd === "-v") {
     console.log(PACKAGE_VERSION);

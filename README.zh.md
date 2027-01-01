@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
 [![VS Code Marketplace](https://img.shields.io/badge/VS%20Code-roarpeng.graphflow-blue)](https://marketplace.visualstudio.com/items?itemName=roarpeng.graphflow)
 
-**面向 AI 编码时代的确定性变更门禁与跨 Agent 会话总线。** 当前 package 版本为 v4.1.0。仍只提供四个确定性 MCP 工具，全部本地运行；4.0 在 3.x 引擎之上加入了本地安全升级与变更门禁。
+**面向 AI 编码时代的确定性变更门禁与跨 Agent 会话总线。** 当前 package 版本为 v5.0.1。仍只提供四个确定性 MCP 工具，全部本地运行；4.0 在 3.x 引擎之上加入了本地安全升级与变更门禁。
 
 ## 4.0.0 的新内容
 
