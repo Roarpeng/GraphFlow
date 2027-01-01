@@ -72,7 +72,7 @@ jobs:
 
       - name: Archive attestation artifact
         if: always() && hashFiles('.graphflow/attestation.json') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: graphflow-pr-attestation
           path: .graphflow/attestation.json
