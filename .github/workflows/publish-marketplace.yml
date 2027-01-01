@@ -10,9 +10,11 @@ permissions:
   actions: write
 
 jobs:
-  github-release:
-    name: GitHub Release with VSIX asset
+  build-vsix:
+    name: Build and verify VSIX
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -21,17 +23,57 @@ jobs:
         with:
           node-version: 22
 
+      - name: Verify extension version matches tag
+        id: meta
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          VERSION=$(node -p "require('./vscode-extension/package.json').version")
+          ROOT_VERSION=$(node -p "require('./package.json').version")
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if [ "${VERSION}" != "${ROOT_VERSION}" ]; then
+            echo "::error::Version mismatch: vscode-extension/package.json is ${VERSION}, root package.json is ${ROOT_VERSION}."
+            exit 1
+          fi
+          if [ "${REF_TYPE}" = "tag" ] && [ "${REF_NAME}" != "v${VERSION}" ]; then
+            echo "::error::Tag ${REF_NAME} does not match vscode-extension/package.json version v${VERSION}. Refusing to publish mismatched VSIX."
+            exit 1
+          fi
+
       - name: Package VSIX
         run: |
           cd vscode-extension
           VERSION=$(node -p "require('./package.json').version")
           npx --yes @vscode/vsce package --no-dependencies -o "graphflow-${VERSION}.vsix"
 
+      - name: Upload VSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: graphflow-vsix
+          path: vscode-extension/graphflow-*.vsix
+          if-no-files-found: error
+          retention-days: 7
+
+  github-release:
+    name: GitHub Release with VSIX asset
+    needs: build-vsix
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download VSIX artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: graphflow-vsix
+          path: vscode-extension
+
       - name: Create GitHub Release and upload VSIX
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.build-vsix.outputs.version }}
         run: |
-          VERSION=$(node -p "require('./vscode-extension/package.json').version")
           TAG="v${VERSION}"
           VSIX="vscode-extension/graphflow-${VERSION}.vsix"
           # `gh release create` fails WHOLESALE when the release already exists — it does
@@ -53,8 +95,8 @@ jobs:
       - name: Verify the VSIX is attached to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.build-vsix.outputs.version }}
         run: |
-          VERSION=$(node -p "require('./vscode-extension/package.json').version")
           TAG="v${VERSION}"
           ASSET="graphflow-${VERSION}.vsix"
           # Make a missing asset a hard failure. The previous silent-skip is exactly how
@@ -71,14 +113,16 @@ jobs:
           exit 1
 
       - name: Point the major tag at this release
-        # `action.yml` is used as `Roarpeng/GraphFlow@v4`, by hand and by the workflow that
-        # `graphflow init --ci` writes, so the major tag has to follow the latest release of
-        # its major. The ref is moved through the API with this workflow's own token, which
-        # starts no run: a pushed tag would start both publish workflows a second time.
+        # `action.yml` is used as `Roarpeng/GraphFlow@v4` / `@v5`, by hand and by the
+        # workflow that `graphflow init --ci` writes, so the major tag has to follow the
+        # latest release of its major. The ref is moved through the API with this workflow's
+        # own token, which starts no run: a pushed tag would start both publish workflows a
+        # second time.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.build-vsix.outputs.version }}
         run: |
-          MAJOR="v$(node -p "require('./vscode-extension/package.json').version" | cut -d. -f1)"
+          MAJOR="v$(echo "${VERSION}" | cut -d. -f1)"
           if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${MAJOR}" >/dev/null 2>&1; then
             gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${MAJOR}" -f sha="${GITHUB_SHA}" -F force=true
           else
@@ -87,6 +131,7 @@ jobs:
 
   publish-marketplace:
     name: Publish to VS Code Marketplace
+    needs: build-vsix
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -110,24 +155,89 @@ jobs:
         if: steps.creds.outputs.mode == 'none' && github.event_name == 'workflow_dispatch'
         run: echo "::warning::Skipping VS Code Marketplace publish (neither VSCE_PAT nor AZURE_CLIENT_ID configured)."
 
+      - name: Fail when no Marketplace credentials on tag release
+        if: steps.creds.outputs.mode == 'none' && github.event_name != 'workflow_dispatch'
+        run: |
+          echo "::error::VS Code Marketplace publish cannot run: neither VSCE_PAT nor AZURE_CLIENT_ID is configured."
+          exit 1
+
       - name: Setup Node.js
         if: steps.creds.outputs.mode != 'none'
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Install vsce
+      - name: Download VSIX artifact
         if: steps.creds.outputs.mode != 'none'
+        uses: actions/download-artifact@v4
+        with:
+          name: graphflow-vsix
+          path: vscode-extension
+
+      - name: Check Marketplace version ordering
+        id: mpcheck
+        if: steps.creds.outputs.mode != 'none'
+        env:
+          VERSION: ${{ needs.build-vsix.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("vscode-extension/package.json", "utf8"));
+            const target = process.env.VERSION;
+            const extId = `${pkg.publisher}.${pkg.name}`;
+            const cmp = (a, b) => {
+              const pa = a.split(".").map(Number);
+              const pb = b.split(".").map(Number);
+              for (let i = 0; i < 3; i++) {
+                if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+              }
+              return 0;
+            };
+            fetch("https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery", {
+              method: "POST",
+              headers: {
+                "Accept": "application/json;api-version=3.0-preview.1",
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                filters: [{ criteria: [{ filterType: 7, value: extId }] }],
+                flags: 914,
+              }),
+            })
+              .then(r => (r.ok ? r.json() : null))
+              .then(data => {
+                const versions = (data?.results?.[0]?.extensions?.[0]?.versions || []).map(v => v.version);
+                const latest = [...versions].sort((a, b) => cmp(b, a))[0] || "";
+                console.log(`Marketplace ${extId}: latest=${latest || "(none)"}, target=${target}`);
+                if (latest && cmp(latest, target) > 0) {
+                  console.log(`::error::VS Code Marketplace already has a newer version ${latest} > ${target}. Publishing ${target} would remain hidden behind ${latest}; bump the version above ${latest} and re-release.`);
+                  process.exit(1);
+                } else if (versions.includes(target)) {
+                  console.log(`::notice::${extId}@${target} already exists on VS Code Marketplace.`);
+                  fs.appendFileSync(process.env.GITHUB_OUTPUT, "skip=true\n");
+                } else {
+                  fs.appendFileSync(process.env.GITHUB_OUTPUT, "skip=false\n");
+                }
+              })
+              .catch(err => {
+                console.log(`::warning::Could not query Marketplace version (${err.message}); proceeding with vsce publish.`);
+                fs.appendFileSync(process.env.GITHUB_OUTPUT, "skip=false\n");
+              });
+          '
+
+      - name: Install vsce
+        if: steps.creds.outputs.mode != 'none' && steps.mpcheck.outputs.skip != 'true'
         run: npm install -g @vscode/vsce
 
       - name: Publish to VS Code Marketplace (PAT mode)
-        if: steps.creds.outputs.mode == 'pat'
+        if: steps.creds.outputs.mode == 'pat' && steps.mpcheck.outputs.skip != 'true'
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
+          VERSION: ${{ needs.build-vsix.outputs.version }}
         run: |
           cd vscode-extension
           set +e
-          out=$(vsce publish --no-dependencies --no-git-tag-version --pat "$VSCE_PAT" 2>&1); code=$?
+          out=$(vsce publish --packagePath "graphflow-${VERSION}.vsix" --pat "$VSCE_PAT" 2>&1); code=$?
           set -e
           echo "$out"
           if [ $code -ne 0 ]; then
@@ -139,7 +249,7 @@ jobs:
           fi
 
       - name: Azure Login (Entra ID mode)
-        if: steps.creds.outputs.mode == 'azure'
+        if: steps.creds.outputs.mode == 'azure' && steps.mpcheck.outputs.skip != 'true'
         uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -147,11 +257,13 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Publish to VS Code Marketplace (Entra ID mode)
-        if: steps.creds.outputs.mode == 'azure'
+        if: steps.creds.outputs.mode == 'azure' && steps.mpcheck.outputs.skip != 'true'
+        env:
+          VERSION: ${{ needs.build-vsix.outputs.version }}
         run: |
           cd vscode-extension
           set +e
-          out=$(vsce publish --no-dependencies --no-git-tag-version --azure-credential 2>&1); code=$?
+          out=$(vsce publish --packagePath "graphflow-${VERSION}.vsix" --azure-credential 2>&1); code=$?
           set -e
           echo "$out"
           if [ $code -ne 0 ]; then
@@ -164,6 +276,7 @@ jobs:
 
   publish-openvsx:
     name: Publish to Open VSX
+    needs: build-vsix
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -190,19 +303,26 @@ jobs:
         with:
           node-version: 22
 
-      - name: Package VSIX and publish to Open VSX (Idempotent)
+      - name: Download VSIX artifact
+        if: steps.ovsx.outputs.mode == 'pat'
+        uses: actions/download-artifact@v4
+        with:
+          name: graphflow-vsix
+          path: vscode-extension
+
+      - name: Publish VSIX to Open VSX (Idempotent)
         if: steps.ovsx.outputs.mode == 'pat'
         env:
           OPEN_VSX_TOKEN: ${{ secrets.open_vsx_token != '' && secrets.open_vsx_token || secrets.OPEN_VSX_TOKEN || secrets.OVSX_PAT }}
           OVSX_NAMESPACE: roarpeng
+          VERSION: ${{ needs.build-vsix.outputs.version }}
         run: |
           cd vscode-extension
           NAME=$(node -p "require('./package.json').name")
-          VERSION=$(node -p "require('./package.json').version")
           NS="${OVSX_NAMESPACE:-roarpeng}"
 
-          EXISTING_VER=$(node -e "
-            fetch('https://open-vsx.org/api/' + process.env.OVSX_NAMESPACE + '/' + '$NAME')
+          EXISTING_VER=$(EXT_NAME="$NAME" node -e "
+            fetch('https://open-vsx.org/api/' + process.env.OVSX_NAMESPACE + '/' + process.env.EXT_NAME)
               .then(r => r.ok ? r.json() : {})
               .then(d => console.log(d.version || ''))
               .catch(() => console.log(''));
@@ -212,16 +332,17 @@ jobs:
             exit 0
           fi
 
-          npx --yes @vscode/vsce package --no-dependencies -o "graphflow-${VERSION}.vsix"
           set +e
           out=$(npx --yes ovsx publish "graphflow-${VERSION}.vsix" --pat "${OPEN_VSX_TOKEN}" 2>&1); code=$?
           set -e
           echo "$out"
-          rm -f "graphflow-${VERSION}.vsix"
           if [ $code -ne 0 ]; then
             if echo "$out" | grep -qi "already published\|already exists"; then
               echo "${NS}.${NAME}@${VERSION} already exists on Open VSX; skipping (idempotent)."
               exit 0
+            fi
+            if echo "$out" | grep -qi "sign the publisher agreement"; then
+              echo "::error::Open VSX publisher agreement is not signed. Log in with Eclipse at https://open-vsx.org, accept the publisher agreement (https://github.com/eclipse/openvsx/wiki/Publishing-Extensions), then re-run this job."
             fi
             exit $code
           fi

@@ -1,6 +1,6 @@
 ---
 name: graphflow
-version: 5.0.0
+version: 5.0.2
 display_name: GraphFlow v5.0 Code Change Compiler
 author: roarpeng
 description: Code Change Compiler with 0-token routing, PRIMITIVE_AST body+testAnchor packets, and atomic gf_transform.

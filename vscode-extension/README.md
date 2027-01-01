@@ -1,4 +1,4 @@
-# GraphFlow Token-First Surgical Engine (v5.0.0)
+# GraphFlow Token-First Surgical Engine (v5.0.2)
 
 Token-First Surgical Code Engine for AI Coding Agents across **TypeScript/JS, Python, Go, Rust, C/C++, and C#** — true AST for all six language families (`@babel/parser` for TS/JS, optional tree-sitter grammars for the other five with structural fallback), plus a self-written semantic index for confidence-gated call-target resolution and BM25/IDF-capped, confidence-labelled doc↔code links. Six-language parity is regression-tested (51-case matrix — Rust trait dispatch and C# `record` handling closed), bilingual retrieval scores **1.000 EN / 1.000 ZH** on isolated + packed corpora, and **local task reflection** replays recorded shell instructions with no LLM/network calls (explicit record or external-log auto-harvest):
 
