@@ -517,9 +517,28 @@ function executeV3ToolCallCore(
         const selectedTests = useFull && hasFullSuite ? ["<npm test full suite>"] : affectedTests;
         const suggestedCmd = useFull && hasFullSuite ? "npm test" : buildAffectedTestCommand(affectedTests, rootDir);
         const coverageStatus = affectedTests.length > 0 ? "TARGETED" : "UNKNOWN";
-        const plan = { selectedTests, selectionReasons: selectedTests.map((test) => `${test}: ${useFull ? "full-suite verification" : "reverse import or test-name match (up to 6 hops)"}`),
-          coverageStatus, uncoveredRisk: affectedTests.length === 0 ? "No matching test files found" : "Heuristic routing may miss dynamic dependencies",
-          planHash: `sha256:${contentSha256(JSON.stringify([resolvedChanges, selectedTests, suggestedCmd]))}` };
+        const showAll = args.full === true || args.verbose === true;
+        const displayedTests = showAll ? selectedTests : selectedTests.slice(0, 10);
+        const omittedCount = selectedTests.length - displayedTests.length;
+        const totalTestsInRepo = resolveAffectedTests(rootDir, []).affectedTests.length || undefined;
+        const reductionPct = totalTestsInRepo && totalTestsInRepo > 0
+          ? Number((((totalTestsInRepo - affectedTests.length) / totalTestsInRepo) * 100).toFixed(1))
+          : undefined;
+        const compactSuggestedCmd = !showAll && affectedTests.length > 10
+          ? `gf_exec({ cmd: "run-affected-tests", changedFiles: ${JSON.stringify(resolvedChanges)} })`
+          : suggestedCmd;
+        const plan = {
+          changedFiles: resolvedChanges,
+          ...(totalTestsInRepo ? { totalTests: totalTestsInRepo } : {}),
+          routedCount: affectedTests.length,
+          ...(reductionPct !== undefined ? { reductionPct } : {}),
+          selectedTests: displayedTests,
+          ...(omittedCount > 0 ? { omittedCount, truncated: true, hint: "Pass full: true for all test paths." } : {}),
+          suggestedCmd: compactSuggestedCmd,
+          coverageStatus,
+          uncoveredRisk: affectedTests.length === 0 ? "No matching test files found" : "Heuristic routing may miss dynamic dependencies",
+          planHash: `sha256:${contentSha256(JSON.stringify([resolvedChanges, selectedTests, suggestedCmd]))}`,
+        };
         if (args.planOnly === true) return { content: [{ type: "text", text: JSON.stringify(plan) }],
           structuredContent: { tool: "gf_exec", ok: true, status: "UNKNOWN", ...plan } };
         if (affectedTests.length === 0) {
@@ -558,16 +577,19 @@ function executeV3ToolCallCore(
               ...(cb.tripped ? { repeatedFailure: true } : {}), ...plan },
           };
         }
+        const omittedNote = omittedCount > 0 ? `\n... (+${omittedCount} more; pass full: true to expand)` : "";
+        const pctNote = reductionPct !== undefined ? `, -${reductionPct}% vs ${totalTestsInRepo} total` : "";
         return plainTextResponse(
-          `# Affected Tests (${affectedTests.length} test file(s) from ${resolvedChanges.length} changed file(s)):\n` +
-            affectedTests.map((t) => `- ${t}`).join("\n") +
-            `\nRun Command: ${suggestedCmd}`
+          `# Affected Tests (${affectedTests.length} test file(s)${pctNote}, from ${resolvedChanges.length} changed file(s)):\n` +
+            displayedTests.map((t) => `- ${t}`).join("\n") +
+            omittedNote +
+            `\nRun Command: ${compactSuggestedCmd}`
         );
       }
 
-      if (args.run !== true) {
+      if (args.run === false || args.preview === true) {
         return plainTextResponse(
-          `# Preview (not executed)\nCmd: ${cmd}\nPass run: true to execute.`
+          `# Preview (not executed)\nCmd: ${cmd}\nOmit preview/run:false (or pass run: true) to execute.`
         );
       }
 

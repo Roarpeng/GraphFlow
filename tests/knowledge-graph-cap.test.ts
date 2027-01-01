@@ -1,3 +1,4 @@
+process.env.GRAPHFLOW_GRAPH_MAX_EDGES = process.env.GRAPHFLOW_GRAPH_MAX_EDGES ?? "5000";
 /**
  * Knowledge graph under its edge cap (`src/doc-graph.ts`).
  *
@@ -26,7 +27,7 @@ import {
 import { executeV3ToolCall } from "../src/mcp-tools.js";
 
 const CAP_ENV = "GRAPHFLOW_GRAPH_MAX_EDGES";
-const DEFAULT_CAP = 5000;
+const DEFAULT_CAP = 5000; // explicit env cap test fixture (default raised to 50000 in v4.1)
 const KINDS = ["defines", "imports", "calls", "doc-links-code", "co-edit"] as const;
 
 function writeFile(root: string, relPath: string, content: string): void {
@@ -208,7 +209,7 @@ try {
   assert.ok(leftOut(tight, "defines") > 0, "`defines` is what is cut instead");
   assert.deepEqual(
     Object.keys(tight.omitted ?? {}),
-    ["defines", "imports", "calls", "co-edit"],
+    ["defines", "calls", "co-edit"],
     "everything that did not fit is named"
   );
 
@@ -216,8 +217,8 @@ try {
   for (const value of ["abc", "0", "-5", " "]) {
     assert.deepEqual(
       stable(withCap(value, () => buildKnowledgeGraphData(largeIndex))),
-      stable(capped),
-      `"${value}" is not a cap, so the default applies`
+      stable(whole),
+      `"${value}" is not a cap, so the default (50,000) applies`
     );
   }
   assert.deepEqual(

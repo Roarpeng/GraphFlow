@@ -1123,7 +1123,7 @@ export function foldFileSkeleton(
       }
     } else if (
       (sym.kind === "interface" || sym.kind === "type" || sym.kind === "enum" || sym.kind === "struct") &&
-      span > 20
+      span > 4
     ) {
       const sigLine = (lines[sym.line - 1] ?? sym.signature).trimEnd();
       const suffix = isPython
@@ -1133,6 +1133,29 @@ export function foldFileSkeleton(
         endLine: sym.endLine,
         replacement: `${String(sym.line).padStart(4)}: ${sigLine}${suffix}`,
       });
+    }
+  }
+
+  // Fold multi-line JSDoc comments (/** ... */ spanning > 3 lines) when not inside an already-folded span.
+  for (let i = 0; i < lines.length; i += 1) {
+    const startTrim = (lines[i] ?? "").trimStart();
+    if (!startTrim.startsWith("/**") || startTrim.includes("*/")) continue;
+    const startLn = i + 1;
+    if (foldRanges.has(startLn)) continue;
+    let endIdx = -1;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if ((lines[j] ?? "").includes("*/")) {
+        endIdx = j;
+        break;
+      }
+    }
+    if (endIdx > i + 2) {
+      const firstText = (lines[i] ?? "").trimEnd();
+      foldRanges.set(startLn, {
+        endLine: endIdx + 1,
+        replacement: `${String(startLn).padStart(4)}: ${firstText} /* ... JSDoc ${endIdx - i + 1}L folded ... */`,
+      });
+      i = endIdx;
     }
   }
 

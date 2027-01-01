@@ -356,9 +356,34 @@ function aliasModuleResolvesToTarget(
   if (resolved) {
     if (resolved === targetFile) return true;
     if (
-      moduleReexportsSymbolFromTarget(index, resolved, symbolName, targetFile, fileSet, 3, new Set<string>())
+      moduleReexportsSymbolFromTarget(index, resolved, symbolName, targetFile, fileSet, 5, new Set<string>())
     ) {
       return true;
+    }
+  }
+  // Monorepo/workspace bare package specifier fallback (e.g. "zod/v4" -> packages/zod/src/v4/index.ts)
+  if (family === "js" && !moduleSpec.startsWith(".") && !moduleSpec.startsWith("/")) {
+    const parts = moduleSpec.split("/").filter(Boolean);
+    const subPath = parts.length > 1 ? parts.slice(1).join("/") : "";
+    const pkgName = parts[0]!;
+    const candidates = [
+      ...(subPath ? [
+        `packages/${pkgName}/src/${subPath}/index.ts`,
+        `packages/${pkgName}/src/${subPath}/external.ts`,
+        `packages/${pkgName}/src/${subPath}.ts`,
+        `src/${subPath}/index.ts`,
+        `src/${subPath}.ts`,
+      ] : [
+        `packages/${pkgName}/src/index.ts`,
+        `src/index.ts`,
+      ]),
+    ];
+    for (const candidate of candidates) {
+      if (!fileSet.has(candidate)) continue;
+      if (candidate === targetFile) return true;
+      if (moduleReexportsSymbolFromTarget(index, candidate, symbolName, targetFile, fileSet, 5, new Set<string>())) {
+        return true;
+      }
     }
   }
   if (family === "python") {

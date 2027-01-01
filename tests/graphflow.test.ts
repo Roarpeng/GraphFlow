@@ -875,7 +875,7 @@ async function runAllTests(): Promise<void> {
           tool_input: { command: "pytest" },
           tool_response: {
             exit_code: 0,
-            stdout: Array.from({ length: 60 }, (_, i) => `py/test_mod_${i}.py .... [100%]`).join("\n") + "\n60 passed in 0.82s",
+            stdout: Array.from({ length: 100 }, (_, i) => `py/test_mod_${i}.py .... [100%]`).join("\n") + "\n100 passed in 0.82s",
             stderr: "",
           },
         },
@@ -1579,8 +1579,10 @@ async function runAllTests(): Promise<void> {
       rmSync(pkgPath, { force: true });
 
       // --- D-2: run:true gating for plain commands + [Last Test Status] noise filter ---
-      const preview = executeV3ToolCall("gf_exec", { cmd: "echo leaked-d2" }, root);
-      assert.ok(preview.content[0]!.text.startsWith("# Preview (not executed)"), "D-2: no-run must return a preview");
+      const preview = executeV3ToolCall("gf_exec", { cmd: "echo leaked-d2", run: false }, root);
+      assert.ok(preview.content[0]!.text.startsWith("# Preview (not executed)"), "D-2: run:false must return a preview");
+      const previewFlag = executeV3ToolCall("gf_exec", { cmd: "echo leaked-d2-flag", preview: true }, root);
+      assert.ok(previewFlag.content[0]!.text.startsWith("# Preview (not executed)"), "D-2: preview:true must return a preview");
       assert.ok(!preview.content[0]!.text.includes("PASS ["), "D-2: no-run preview must not execute the command");
       const executed = executeV3ToolCall("gf_exec", { cmd: "echo ran-d2", run: true, sessionId: "d2-sess" }, root);
       assert.ok(executed.content[0]!.text.includes("PASS"), "D-2: run:true must execute");

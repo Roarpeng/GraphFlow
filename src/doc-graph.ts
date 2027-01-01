@@ -1917,7 +1917,7 @@ export function generateCrossAgentBrief(index: ReturnType<typeof getWorkspaceAst
  * keeps its doc links first and its co-edits ahead of `calls` edges, the bulk of a large
  * repository, and reports in `omitted` what it left out.
  */
-const DEFAULT_MAX_KNOWLEDGE_GRAPH_EDGES = 5000;
+const DEFAULT_MAX_KNOWLEDGE_GRAPH_EDGES = 50000;
 const MAX_KNOWLEDGE_GRAPH_EDGES_ENV = "GRAPHFLOW_GRAPH_MAX_EDGES";
 
 /** The edge cap (`GRAPHFLOW_GRAPH_MAX_EDGES`, default 5,000), read per build like the doc-link cap. */
@@ -3151,7 +3151,7 @@ export function buildKnowledgeGraphData(
 
   // ── 6a. `defines` and `imports`, grouped by kind rather than by file ──
   // The structure of the code comes next; `calls` take what the other kinds leave (stage 7).
-  for (const kind of ["defines", "imports"] as const) {
+  for (const kind of ["imports", "defines"] as const) {
     for (const relFile of orderedFiles) {
       for (const edge of contributions.get(relFile)?.[kind] ?? []) addEdge(edge);
     }

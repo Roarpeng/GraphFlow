@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
 [![VS Code Marketplace](https://img.shields.io/badge/VS%20Code-roarpeng.graphflow-blue)](https://marketplace.visualstudio.com/items?itemName=roarpeng.graphflow)
 
-**Deterministic change gate and cross-agent session bus for the AI coding era.** The package is v4.0.0. It still exposes four deterministic MCP tools, all running locally; 4.0 adds the local safety upgrade and the change gate on top of the 3.x engine.
+**Deterministic change gate and cross-agent session bus for the AI coding era.** The package is v4.1.0. It still exposes four deterministic MCP tools, all running locally; 4.0 adds the local safety upgrade and the change gate on top of the 3.x engine.
 
 ## What's new in 4.0.0
 

@@ -32,6 +32,7 @@ import {
   type AstCallSite,
   type AstSymbol,
 } from "./ast-engine.js";
+import { parseArity } from "./pr-verifier.js";
 import {
   escapeRegExp,
   ID_CONTINUE_CLASS,
@@ -1008,6 +1009,15 @@ function judgeInvariants(safeRoot: string, writes: ProposedWrite[]): { rejection
   return check.blocked ? { rejection: check.notes.join("\n"), notes: [] } : { notes: check.notes };
 }
 
+function extractDeclarationHeader(content: string, sym: AstSymbol): string {
+  const lines = content.split(/\r?\n/);
+  const startIdx = Math.max(0, sym.line - 1);
+  const endIdx = Math.min(lines.length, Math.max(startIdx + 1, Math.min(sym.endLine, sym.line + 14)));
+  const snippet = lines.slice(startIdx, endIdx).join("\n");
+  if (snippet.includes("(")) return snippet;
+  return sym.signature ?? snippet;
+}
+
 export function executeSurgicalEdit(input: SurgicalEditInput): SurgicalEditResult {
   const safeRootForCommit = resolveSafeWorkspaceRoot(input.rootDir);
   if (input.mode === "commit") {
@@ -1333,8 +1343,9 @@ export function executeSurgicalEdit(input: SurgicalEditInput): SurgicalEditResul
 
     // Check Removed Exports & Caller Arity Drift (including internal/private functions)
     const afterSymbolsByName = new Map(staged.afterAst.symbols.map((s) => [s.name, s]));
+    const afterSymbolsByNameAndKind = new Map(staged.afterAst.symbols.map((s) => [`${s.name}::${s.kind}`, s]));
     for (const oldSym of staged.beforeAst.symbols) {
-      const newSym = afterSymbolsByName.get(oldSym.name);
+      const newSym = afterSymbolsByNameAndKind.get(`${oldSym.name}::${oldSym.kind}`) ?? afterSymbolsByName.get(oldSym.name);
       if (oldSym.exported && (!newSym || !newSym.exported)) {
         const blast = computeBlastRadius(index, relPath, oldSym.name, 4);
         const stillNames = new RegExp(identifierBoundary(oldSym.name), "u");
@@ -1355,21 +1366,55 @@ export function executeSurgicalEdit(input: SurgicalEditInput): SurgicalEditResul
       } else if (
         newSym &&
         typeof oldSym.paramsCount === "number" &&
-        typeof newSym.paramsCount === "number" &&
-        oldSym.paramsCount !== newSym.paramsCount
+        typeof newSym.paramsCount === "number"
       ) {
-        const blast = computeBlastRadius(index, relPath, oldSym.name, 5);
-        for (const site of blast.callSites) {
-          const candidateCalls = stagedFiles.get(site.file)?.afterAst.calls.filter((call) => call.callee === oldSym.name && !call.isDeclaration);
-          const calls = candidateCalls ?? [site];
-          if (calls.some((call) => call.argsCount > newSym.paramsCount! ||
-              (newSym.paramsCount! > oldSym.paramsCount! && call.argsCount < newSym.paramsCount!))) {
-            diagnostics.push({
-              severity: "error",
-              kind: "caller-arity-mismatch",
-              location: `${site.file}:${site.line}`,
-              message: `Caller passes ${site.argsCount} arg(s) to '${newSym.name}', which now declares ${newSym.paramsCount} param(s)`,
-            });
+        const oldHeader = extractDeclarationHeader(staged.originalContent, oldSym);
+        const newHeader = extractDeclarationHeader(staged.updatedContent, newSym);
+        const oldHeaderNorm = oldHeader.replace(/\s+/g, " ").trim();
+        const newHeaderNorm = newHeader.replace(/\s+/g, " ").trim();
+        if (oldHeaderNorm !== newHeaderNorm) {
+          const oldArity = parseArity(oldHeader);
+          const newArity = parseArity(newHeader);
+          const arityChanged =
+            oldArity && newArity
+              ? oldArity.required !== newArity.required ||
+                oldArity.total !== newArity.total ||
+                oldArity.rest !== newArity.rest
+              : oldSym.paramsCount !== newSym.paramsCount;
+          if (arityChanged) {
+            const blast = computeBlastRadius(index, relPath, oldSym.name, 5);
+            const seenLocations = new Set<string>();
+            for (const site of blast.callSites) {
+              const locKey = `${site.file}:${site.line}::${newSym.name}`;
+              if (seenLocations.has(locKey)) continue;
+              const candidateCalls = stagedFiles.get(site.file)?.afterAst.calls.filter((call) => call.callee === oldSym.name && !call.isDeclaration);
+              const calls = candidateCalls ?? [site];
+              const mismatch =
+                oldArity && newArity
+                  ? calls.some(
+                      (call) =>
+                        (!newArity.rest && call.argsCount > newArity.total) ||
+                        (newArity.required > oldArity.required && call.argsCount < newArity.required)
+                    )
+                  : calls.some(
+                      (call) =>
+                        call.argsCount > newSym.paramsCount! ||
+                        (newSym.paramsCount! > oldSym.paramsCount! && call.argsCount < newSym.paramsCount!)
+                    );
+              if (mismatch) {
+                seenLocations.add(locKey);
+                const msg =
+                  oldArity && newArity
+                    ? `Caller passes ${site.argsCount} arg(s) to '${newSym.name}', which now requires ${newArity.required} param(s) (total ${newArity.total})`
+                    : `Caller passes ${site.argsCount} arg(s) to '${newSym.name}', which now declares ${newSym.paramsCount} param(s)`;
+                diagnostics.push({
+                  severity: "error",
+                  kind: "caller-arity-mismatch",
+                  location: `${site.file}:${site.line}`,
+                  message: msg,
+                });
+              }
+            }
           }
         }
       }

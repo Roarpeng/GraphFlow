@@ -4,7 +4,7 @@
   "displayName": "GraphFlow Token-First Surgical Engine",
   "description": "Deterministic change gate, cross-agent session bus, repository immune system, and Token-First surgical engine (true AST for TS/JS, Python, Go, Rust, C/C++, C#) for AI coding agents across 22 hosts.",
   "icon": "media/graphflow.png",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

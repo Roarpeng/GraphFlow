@@ -339,18 +339,27 @@ interface Arity {
   rest: boolean;
 }
 
-/** Split a parameter list on top-level commas; brackets, braces and generics keep it whole. */
+/** Split a parameter list on top-level commas; brackets, braces, generics and strings keep it whole. */
 function splitTopLevel(list: string): string[] {
   const parts: string[] = [];
   let depth = 0;
+  let quote: string | null = null;
   let start = 0;
   for (let i = 0; i < list.length; i += 1) {
     const ch = list[i]!;
     const prev = list[i - 1] ?? "";
+    if (quote) {
+      if (ch === quote && prev !== "\\") quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
     if (ch === "(" || ch === "[" || ch === "{") depth += 1;
     else if (ch === ")" || ch === "]" || ch === "}") depth -= 1;
-    else if (ch === "<" && /[A-Za-z0-9_$>\]/]/.test(prev)) depth += 1;
-    else if (ch === ">" && /[A-Za-z0-9_$>\]/]/.test(prev)) depth -= 1;
+    else if (ch === "<" && /[A-Za-z0-9_$>\]]/.test(prev)) depth += 1;
+    else if (ch === ">" && /[A-Za-z0-9_$>\]]/.test(prev)) depth -= 1;
     else if (ch === "," && depth === 0) {
       parts.push(list.slice(start, i));
       start = i + 1;
@@ -360,11 +369,22 @@ function splitTopLevel(list: string): string[] {
   return parts;
 }
 
-/** The parameter's own text: nested groups (types, destructuring patterns) removed. */
+/** The parameter's own text: nested groups (types, destructuring patterns) and string literals removed. */
 function flatten(param: string): string {
   let flat = "";
   let depth = 0;
-  for (const ch of param) {
+  let quote: string | null = null;
+  for (let i = 0; i < param.length; i += 1) {
+    const ch = param[i]!;
+    const prev = param[i - 1] ?? "";
+    if (quote) {
+      if (ch === quote && prev !== "\\") quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
     if (ch === "(" || ch === "[" || ch === "{") depth += 1;
     else if (ch === ")" || ch === "]" || ch === "}") depth -= 1;
     else if (depth === 0) flat += ch;

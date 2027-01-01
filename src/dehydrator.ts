@@ -185,7 +185,8 @@ export function dehydrateCommandOutput(params: {
     // costs correctness: a runner that prints its own `PASS ...` line makes the
     // summary regex drop the actual result (the local-task runner did exactly
     // that). Keep the raw text when there is nothing meaningful to save.
-    if (combinedRaw.length > 0 && combinedRaw.length <= 240) {
+    const rawLineCount = combinedRaw.length > 0 ? combinedRaw.split("\n").length : 0;
+    if (combinedRaw.length > 0 && rawBytes <= 4096 && rawLineCount <= 80) {
       const shortText = `PASS [exit=0, ${params.durationMs}ms]\n${combinedRaw}`;
       return {
         ok: true,
