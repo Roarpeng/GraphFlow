@@ -140,11 +140,34 @@ export function parseMicroOps(input: unknown): MicroOp[] {
           throw new Error("INSERT_LINES requires number 'afterLine' and string 'code'");
         }
         break;
-      case "ADD_TEST_CASE":
-        if (typeof obj.testName !== "string" || typeof obj.code !== "string") {
-          throw new Error("ADD_TEST_CASE requires string fields: file, testName, code");
+      case "ADD_TEST_CASE": {
+        const codeStr =
+          typeof obj.code === "string"
+            ? obj.code
+            : typeof obj.testCode === "string"
+              ? obj.testCode
+              : typeof obj.body === "string"
+                ? obj.body
+                : "";
+        if (!codeStr.trim()) {
+          throw new Error(
+            'ADD_TEST_CASE requires file, code, and testName (or test("...") header). Example: {"op":"ADD_TEST_CASE","file":"a.test.ts","testName":"handles 0","code":"expect(f(0)).toBe(0);"}'
+          );
         }
+        let testName = typeof obj.testName === "string" ? obj.testName.trim() : "";
+        if (!testName) {
+          const m = codeStr.match(/(?:^|[\s;])(?:test|it|describe)(?:\.\w+)?\s*\(\s*(?:"([^"\n]+)"|'([^'\n]+)'|`([^`\n]+)`)/);
+          testName = (m?.[1] ?? m?.[2] ?? m?.[3] ?? "").trim();
+        }
+        if (!testName) {
+          throw new Error(
+            'ADD_TEST_CASE requires testName or test("...")/it("...") header in code. Example: {"op":"ADD_TEST_CASE","file":"a.test.ts","testName":"handles 0","code":"expect(f(0)).toBe(0);"}'
+          );
+        }
+        obj.code = codeStr;
+        obj.testName = testName;
         break;
+      }
     }
     ops.push(item as MicroOp);
   }

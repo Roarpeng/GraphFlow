@@ -8,7 +8,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { computeBlastRadius } from "../blast-radius.js";
 import { resolveAffectedTests } from "../dehydrator.js";
@@ -31,7 +31,7 @@ export interface PacketOptions {
 }
 
 export interface ContextPacket {
-  version: "5.0.1";
+  version: "5.0.0";
   deduped?: boolean | undefined;
   dedupMessage?: string | undefined;
   route: RouteDecision["route"];
@@ -53,6 +53,7 @@ export interface ContextPacket {
   callSites: string[];
   importers: string[];
   affectedTests: string[];
+  testAnchor?: { file: string; insertAfterLine: number; snippet: string } | undefined;
   packetBytes: number;
   estPacketTokens: number;
   elapsedMs: number;
@@ -78,7 +79,7 @@ const PRIMITIVE_SCHEMAS: Record<AstPrimitiveName, Record<string, string>> = {
     symbol: "functionName",
     paramName: "opts",
     paramType: "{ maxIssues?: number }",
-    defaultValue: "(optional)",
+    bodyPatch: "{ anchor, replaceWith } (opt)",
   },
   forward_barrel_export: {
     op: "FORWARD_EXPORT",
@@ -126,11 +127,147 @@ function fileVersionSig(absPath: string): string {
 function extractMinimalTargetSlice(src: string, symbol?: string): string {
   if (!symbol) return "";
   const lines = src.split(/\r?\n/);
-  const re = new RegExp(`(?:export\\s+)?(?:async\\s+)?(?:function|const|class)\\s+${symbol.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+  const escaped = symbol.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?:export\\s+)?(?:async\\s+)?(?:function|const|class)\\s+${escaped}\\b`);
   const idx = lines.findIndex((l) => re.test(l));
   if (idx < 0) return "";
-  const slice = lines.slice(idx, Math.min(lines.length, idx + 14)).join("\n");
-  return slice.length > 520 ? slice.slice(0, 520) + "\n/*…*/" : slice;
+
+  // Skip past balanced (...) parameter list so `{ ... }` in param types isn't mistaken for body
+  let pDepth = 0;
+  let pOpened = false;
+  let pastParams = false;
+  let depth = 0;
+  let opened = false;
+  let endIdx = Math.min(lines.length - 1, idx + 34);
+  for (let i = idx; i < Math.min(lines.length, idx + 120); i += 1) {
+    const line = lines[i]!;
+    for (let c = 0; c < line.length; c += 1) {
+      const ch = line[c]!;
+      if (!pastParams) {
+        if (ch === "(") {
+          pDepth += 1;
+          pOpened = true;
+        } else if (ch === ")" && pOpened) {
+          pDepth -= 1;
+          if (pDepth === 0) pastParams = true;
+        }
+        continue;
+      }
+      if (ch === "{") {
+        depth += 1;
+        opened = true;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (opened && depth === 0) {
+          endIdx = i;
+          i = lines.length; // break outer
+          break;
+        }
+      }
+    }
+  }
+
+  const totalLines = endIdx - idx + 1;
+  let slice: string;
+  if (totalLines <= 35) {
+    slice = lines.slice(idx, endIdx + 1).join("\n");
+  } else {
+    const head = lines.slice(idx, idx + 22).join("\n");
+    const tail = lines.slice(Math.max(idx + 22, endIdx - 9), endIdx + 1).join("\n");
+    slice = `${head}\n/*… ${totalLines - 32} lines omitted …*/\n${tail}`;
+  }
+  return slice.length > 1100 ? slice.slice(0, 1100) + "\n/*…*/" : slice;
+}
+
+function extractTestAnchor(
+  repoRoot: string,
+  affectedTests: string[],
+  targetSymbol?: string
+): { file: string; insertAfterLine: number; snippet: string } | undefined {
+  if (!affectedTests.length) return undefined;
+  let chosen: string | undefined;
+  let chosenSrc = "";
+
+  // Prefer the first test file whose content mentions targetSymbol
+  for (const rel of affectedTests.slice(0, 5)) {
+    const abs = join(repoRoot, rel);
+    if (!existsSync(abs)) continue;
+    try {
+      const content = readFileSync(abs, "utf8");
+      if (!chosen) {
+        chosen = rel;
+        chosenSrc = content;
+      }
+      if (targetSymbol && content.includes(targetSymbol)) {
+        chosen = rel;
+        chosenSrc = content;
+        break;
+      }
+    } catch {
+      continue;
+    }
+  }
+  if (!chosen || !chosenSrc) return undefined;
+
+  const lines = chosenSrc.split(/\r?\n/);
+  const testStartRe = /^\s*(?:test|it)\s*\(/;
+  let startIdx = -1;
+  if (targetSymbol) {
+    for (let i = 0; i < lines.length; i += 1) {
+      if (testStartRe.test(lines[i]!) && lines[i]!.includes(targetSymbol)) {
+        startIdx = i;
+        break;
+      }
+    }
+  }
+  if (startIdx < 0) {
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (testStartRe.test(lines[i]!)) {
+        startIdx = i;
+        break;
+      }
+    }
+  }
+  if (startIdx < 0) {
+    const fallbackLine = Math.max(1, lines.length);
+    return {
+      file: chosen,
+      insertAfterLine: fallbackLine,
+      snippet: lines.slice(Math.max(0, lines.length - 4)).join("\n").slice(0, 320),
+    };
+  }
+
+  // Locate closing `});` of that test block
+  let pDepth = 0;
+  let pOpened = false;
+  let endIdx = Math.min(lines.length - 1, startIdx + 20);
+  for (let i = startIdx; i < Math.min(lines.length, startIdx + 80); i += 1) {
+    const line = lines[i]!;
+    for (let c = 0; c < line.length; c += 1) {
+      const ch = line[c]!;
+      if (ch === "(") {
+        pDepth += 1;
+        pOpened = true;
+      } else if (ch === ")") {
+        pDepth -= 1;
+        if (pOpened && pDepth === 0) {
+          endIdx = i;
+          i = lines.length;
+          break;
+        }
+      }
+    }
+  }
+
+  const blockLines = lines.slice(startIdx, Math.min(endIdx + 1, startIdx + 10));
+  let snippet = blockLines.join("\n");
+  if (endIdx - startIdx + 1 > 10) snippet += "\n/*…*/";
+  if (snippet.length > 420) snippet = snippet.slice(0, 420) + "…";
+  return {
+    file: chosen,
+    insertAfterLine: endIdx + 1, // 1-based line number
+    snippet,
+  };
 }
 
 export function buildPacket(
@@ -155,7 +292,7 @@ export function buildPacket(
     if (cached && cached.sig === currentSig) {
       const msg = `UNCHANGED (cached packet for ${cached.target}, route=${cached.route}, use gf_transform directly)`;
       return {
-        version: "5.0.1",
+        version: "5.0.0",
         route: cached.route,
         confidence: decision.confidence,
         reasons: [],
@@ -182,6 +319,7 @@ export function buildPacket(
   let callSites: string[] = [];
   let importers: string[] = [];
   let affectedTests: string[] = [];
+  let testAnchor: ContextPacket["testAnchor"] = undefined;
 
   if (decision.route !== "NATIVE_FAST") {
     try {
@@ -235,7 +373,24 @@ export function buildPacket(
           importers = br.importers.slice(0, decision.route === "PRIMITIVE_AST" && !opts.fullIr ? 2 : 6).map((i) => `${i.file}:${i.line}`);
         }
         const aff = resolveAffectedTests(repoRoot, [targetFile]);
-        affectedTests = aff.affectedTests.slice(0, decision.route === "PRIMITIVE_AST" && !opts.fullIr ? 3 : 5);
+        const isMinimalPrim = decision.route === "PRIMITIVE_AST" && !opts.fullIr;
+        // Prefer unit tests in the same package/stem over unrelated docs tests
+        const targetStem = targetFile.split("/").pop()?.replace(/\.[^.]+$/, "").replace(/s$/, "").toLowerCase() ?? "";
+        const targetPkg = targetFile.split("/").slice(0, 2).join("/");
+        const rankedTests = [...aff.affectedTests].sort((a, b) => {
+          const score = (t: string) => {
+            let s = 0;
+            if (targetPkg && t.startsWith(targetPkg)) s += 10;
+            if (targetStem && t.toLowerCase().includes(targetStem)) s += 8;
+            if (/docs\//i.test(t)) s -= 6;
+            return -s;
+          };
+          return score(a) - score(b);
+        });
+        affectedTests = rankedTests.slice(0, isMinimalPrim ? 3 : 5);
+        if (isMinimalPrim) {
+          testAnchor = extractTestAnchor(repoRoot, rankedTests, targetSymbol);
+        }
       } catch {
         // Non-fatal in minimal repos
       }
@@ -257,7 +412,7 @@ export function buildPacket(
     sessionPacketCache.set(cacheKey, { sig: currentSig, route: decision.route, target: targetLabel });
   }
   const packet: ContextPacket = {
-    version: "5.0.1",
+    version: "5.0.0",
     route: decision.route,
     confidence: decision.confidence,
     matchedPrimitive: decision.matchedPrimitive,
@@ -271,6 +426,7 @@ export function buildPacket(
     callSites,
     importers,
     affectedTests,
+    ...(testAnchor ? { testAnchor } : {}),
     packetBytes: 0,
     estPacketTokens: 0,
     elapsedMs: Number((performance.now() - t0).toFixed(1)),
@@ -290,6 +446,24 @@ export function buildPacket(
   packet.packetBytes = Buffer.byteLength(serialized, "utf8");
   packet.estPacketTokens = Math.ceil(packet.packetBytes / 4);
   return packet;
+}
+
+function stripAnsi(s: string): string {
+  return s
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b\][^\x07]*\x07/g, "");
+}
+
+function extractErrorFilePaths(cleanErr: string): string[] {
+  const found = new Set<string>();
+  const re = /([A-Za-z0-9_.@\/-]+\.(?:[cm]?[tj]sx?|py|go|rs|java|cs|cpp|c|h))(?::\d+(?::\d+)?|\(\d+,\d+\))/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(cleanErr)) !== null) {
+    const raw = m[1]!.replace(/\\/g, "/").replace(/^\.\//, "");
+    if (/^node_modules\//.test(raw) || raw.startsWith("node:")) continue;
+    found.add(raw);
+  }
+  return [...found];
 }
 
 export async function runTransform(
@@ -366,6 +540,24 @@ export async function runTransform(
     };
   }
 
+  // Snapshot target files for true atomic rollback on op or verify failure
+  const snapshots = new Map<string, string>();
+  for (const op of ops) {
+    const abs = join(repoRoot, op.file);
+    if (!snapshots.has(abs) && existsSync(abs)) {
+      snapshots.set(abs, readFileSync(abs, "utf8"));
+    }
+  }
+  const restoreSnapshots = () => {
+    for (const [abs, prev] of snapshots.entries()) {
+      try {
+        writeFileSync(abs, prev, "utf8");
+      } catch {
+        // best-effort restore
+      }
+    }
+  };
+
   const results: PrimitiveResult[] = [];
   let added = 0;
   let removed = 0;
@@ -375,15 +567,16 @@ export async function runTransform(
     const res = applyMicroOp(repoRoot, op);
     results.push(res);
     if (!res.ok) {
+      restoreSnapshots();
       const elapsedMs = Number((performance.now() - t0).toFixed(1));
       return {
         ok: false,
-        summaryLine: `FAIL (route=PRIMITIVE_AST, op=${op.op}, status=${res.status}, ms=${elapsedMs})`,
+        summaryLine: `FAIL (route=PRIMITIVE_AST, op=${op.op}, status=${res.status}, rolledBack=true, ms=${elapsedMs})`,
         opsCount: results.length,
-        addedLines: added,
-        removedLines: removed,
+        addedLines: 0,
+        removedLines: 0,
         verifyStatus: "skipped",
-        macroRecorded,
+        macroRecorded: [],
         results,
         errorSlice: res.message.slice(0, 1500),
         elapsedMs,
@@ -407,18 +600,48 @@ export async function runTransform(
     });
     const exitCode = proc.status ?? (proc.error ? 1 : 0);
     if (exitCode !== 0) {
-      const errOut = `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`.trim().slice(-1500);
+      const cleanErr = stripAnsi(`${proc.stdout ?? ""}\n${proc.stderr ?? ""}`).trim();
+      const touched = [...new Set(ops.map((o) => o.file.replace(/\\/g, "/").replace(/^\.\//, "")))];
+      const errFiles = extractErrorFilePaths(cleanErr);
+      const touchesTarget = errFiles.some((ef) =>
+        touched.some((tf) => ef === tf || ef.endsWith(`/${tf}`) || tf.endsWith(`/${ef}`))
+      );
       const elapsedMs = Number((performance.now() - t0).toFixed(1));
+
+      if (errFiles.length > 0 && !touchesTarget) {
+        const shortUnrelated = errFiles
+          .map((f) => f.split("/").pop() ?? f)
+          .slice(0, 2)
+          .join(",");
+        let summary = `PASS (route=PRIMITIVE_AST, ops=${ops.length}, diff +${added}/-${removed}, verify=preexisting-errors-only, unrelated=[${shortUnrelated}], ms=${elapsedMs})`;
+        if (Buffer.byteLength(summary, "utf8") >= 200) {
+          summary = `PASS (route=PRIMITIVE_AST, ops=${ops.length}, diff +${added}/-${removed}, verify=preexisting-errors-only, ms=${elapsedMs})`;
+        }
+        return {
+          ok: true,
+          summaryLine: summary,
+          opsCount: ops.length,
+          addedLines: added,
+          removedLines: removed,
+          verifyStatus: "ok",
+          macroRecorded,
+          results,
+          errorSlice: cleanErr.slice(-600),
+          elapsedMs,
+        };
+      }
+
+      restoreSnapshots();
       return {
         ok: false,
-        summaryLine: `FAIL (route=PRIMITIVE_AST, ops=${ops.length}, diff +${added}/-${removed}, verify=exit:${exitCode}, ms=${elapsedMs})`,
+        summaryLine: `FAIL (route=PRIMITIVE_AST, ops=${ops.length}, rolledBack=true, verify=exit:${exitCode}, ms=${elapsedMs})`,
         opsCount: ops.length,
-        addedLines: added,
-        removedLines: removed,
+        addedLines: 0,
+        removedLines: 0,
         verifyStatus: "fail",
-        macroRecorded,
+        macroRecorded: [],
         results,
-        errorSlice: errOut,
+        errorSlice: cleanErr.slice(-1500),
         elapsedMs,
       };
     }

@@ -244,7 +244,7 @@ async function main() {
       target: "src/core/errors.ts#prettifyError",
       maxTokens: 2000,
     });
-    assert.equal(packet.version, "5.0.1");
+    assert.equal(packet.version, "5.0.0");
     assert.equal(packet.route, "PRIMITIVE_AST");
     assert.ok(packet.estPacketTokens <= 2000, `packet too large: ${packet.estPacketTokens}`);
     assert.ok(packet.primitiveSchema, "PRIMITIVE_AST packet must include primitiveSchema");
@@ -277,17 +277,20 @@ async function main() {
     else process.env.GRAPHFLOW_MCP_PROFILE = prevProfile;
   }
 
-  // 9. v5.0.1 regressions: PRIMITIVE_AST minimal packet, session dedup, router false-match guard
-  await withTempRepo((dir) => {
+  // 9. v5.0 atomic regressions: PRIMITIVE_AST body+testAnchor packet, session dedup, router false-match guard, atomic gf_transform + rollback
+  await withTempRepo(async (dir) => {
     seedFixtureRepo(dir);
     clearPacketSessionCache();
 
-    // 9a. PRIMITIVE_AST minimal packet <= 1,500 B
+    // 9a. PRIMITIVE_AST packet <= 2,600 B with target body + testAnchor
     const pMin = buildPacket(dir, "给 prettifyError 增加可选参数 opts?: { maxIssues?: number }", {
       target: "src/core/errors.ts#prettifyError",
     });
+    assert.equal(pMin.version, "5.0.0");
     assert.equal(pMin.route, "PRIMITIVE_AST");
-    assert.ok(pMin.packetBytes <= 1500, `expected minimal PRIMITIVE_AST packet <= 1500 B, got ${pMin.packetBytes}`);
+    assert.ok(pMin.packetBytes <= 2600, `expected PRIMITIVE_AST packet <= 2600 B, got ${pMin.packetBytes}`);
+    assert.ok(pMin.irPacket.includes("return lines.join"), "PRIMITIVE_AST packet must include target function body");
+    assert.ok(pMin.testAnchor && pMin.testAnchor.insertAfterLine >= 1, "PRIMITIVE_AST packet must include testAnchor");
     assert.deepEqual(pMin.reasons, []);
     assert.deepEqual(pMin.dictUsed, {});
 
@@ -311,6 +314,138 @@ async function main() {
 
     const rReplace = routeTask(dir, "替换函数体 prettifyError 并处理 maxIssues 逻辑", "src/core/errors.ts#prettifyError");
     assert.notEqual(rReplace.matchedPrimitive, "add_optional_param", `replace-body task false-matched add_optional_param`);
+
+    // 9d. Atomic gf_transform: signature + bodyPatch + ADD_TEST_CASE + verifyCmd in 1 call
+    const beforeErr = readFileSync(join(dir, "src/core/errors.ts"), "utf8");
+    const beforeTest = readFileSync(join(dir, "src/core/errors.test.ts"), "utf8");
+    const failTr = await runTransform(
+      dir,
+      [
+        {
+          op: "ADD_OPT_PARAM",
+          file: "src/core/errors.ts",
+          symbol: "prettifyError",
+          paramName: "opts",
+          paramType: "{ maxIssues?: number }",
+          bodyPatch: {
+            anchor: "return lines.join('\\n');",
+            replaceWith: "return (opts?.maxIssues === 0 ? [] : lines).join('\\n');",
+          },
+        },
+        {
+          op: "ADD_TEST_CASE",
+          file: "src/core/errors.test.ts",
+          testName: "prettifyError maxIssues",
+          afterLine: pMin.testAnchor!.insertAfterLine,
+          code: "const out = prettifyError({ issues: [] }, { maxIssues: 0 }); if (out !== \"\") throw new Error(out);",
+        },
+      ],
+      'node -e "process.exit(1)"'
+    );
+    assert.equal(failTr.ok, false);
+    assert.ok(failTr.summaryLine.includes("rolledBack=true"), `expected rollback receipt, got ${failTr.summaryLine}`);
+    assert.equal(readFileSync(join(dir, "src/core/errors.ts"), "utf8"), beforeErr, "errors.ts must roll back on verify failure");
+    assert.equal(readFileSync(join(dir, "src/core/errors.test.ts"), "utf8"), beforeTest, "errors.test.ts must roll back on verify failure");
+
+    const passTr = await runTransform(
+      dir,
+      [
+        {
+          op: "ADD_OPT_PARAM",
+          file: "src/core/errors.ts",
+          symbol: "prettifyError",
+          paramName: "opts",
+          paramType: "{ maxIssues?: number }",
+          bodyPatch: {
+            anchor: "return lines.join('\\n');",
+            replaceWith: "return (opts?.maxIssues === 0 ? [] : lines).join('\\n');",
+          },
+        },
+        {
+          op: "ADD_TEST_CASE",
+          file: "src/core/errors.test.ts",
+          testName: "prettifyError maxIssues",
+          afterLine: pMin.testAnchor!.insertAfterLine,
+          code: "const out = prettifyError({ issues: [] }, { maxIssues: 0 }); if (out !== \"\") throw new Error(out);",
+        },
+      ],
+      'node -e "process.exit(0)"'
+    );
+    assert.equal(passTr.ok, true, passTr.errorSlice ?? passTr.summaryLine);
+    assert.ok(passTr.summaryLine.startsWith("PASS (") && Buffer.byteLength(passTr.summaryLine, "utf8") < 150, `expected <150B PASS, got ${passTr.summaryLine}`);
+    assert.ok(readFileSync(join(dir, "src/core/errors.ts"), "utf8").includes("opts?: { maxIssues?: number }"));
+    assert.ok(readFileSync(join(dir, "src/core/errors.ts"), "utf8").includes("opts?.maxIssues === 0"));
+    assert.ok(readFileSync(join(dir, "src/core/errors.test.ts"), "utf8").includes("prettifyError maxIssues"));
+
+  });
+
+
+  // 10. v5.0 final hardening: ANSI stripping, preexisting-error non-rollback, target-error rollback, ADD_TEST_CASE auto testName
+  await withTempRepo(async (dir) => {
+    seedFixtureRepo(dir);
+
+    // 10a. ADD_TEST_CASE auto-extracts testName from double, single, and backtick quotes
+    const opsDouble = parseMicroOps({
+      op: "ADD_TEST_CASE",
+      file: "src/core/errors.test.ts",
+      code: 'test("handles double quote", () => { expect(1).toBe(1); });',
+    });
+    assert.equal((opsDouble[0] as any).testName, "handles double quote");
+
+    const opsSingle = parseMicroOps({
+      op: "ADD_TEST_CASE",
+      file: "src/core/errors.test.ts",
+      code: "it('handles single quote', () => { expect(1).toBe(1); });",
+    });
+    assert.equal((opsSingle[0] as any).testName, "handles single quote");
+
+    const opsTick = parseMicroOps({
+      op: "ADD_TEST_CASE",
+      file: "src/core/errors.test.ts",
+      code: "describe(`handles backtick quote`, () => {});",
+    });
+    assert.equal((opsTick[0] as any).testName, "handles backtick quote");
+
+    // 10b. Missing both testName and title header throws clear PARSE_ERROR
+    assert.throws(
+      () => parseMicroOps({ op: "ADD_TEST_CASE", file: "src/core/errors.test.ts", code: "const x = 1;" }),
+      /Example:/
+    );
+
+    // 10c. Unrelated file error with ANSI codes -> strip ANSI, DO NOT rollback, return preexisting-errors-only
+    const trPreexisting = await runTransform(
+      dir,
+      {
+        op: "ADD_OPT_PARAM",
+        file: "src/core/errors.ts",
+        symbol: "prettifyError",
+        paramName: "opts",
+        paramType: "{ maxIssues?: number }",
+      },
+      `node -e "console.error(String.fromCharCode(27) + '[31merror TS2304' + String.fromCharCode(27) + '[0m packages/zod/src/v4/classic/external.ts:12:3'); process.exit(1);"`
+    );
+    assert.equal(trPreexisting.ok, true, `expected pass on unrelated preexisting error, got ${trPreexisting.summaryLine}`);
+    assert.ok(trPreexisting.summaryLine.includes("preexisting-errors-only"), trPreexisting.summaryLine);
+    assert.ok(Buffer.byteLength(trPreexisting.summaryLine, "utf8") < 200, trPreexisting.summaryLine);
+    assert.ok(!trPreexisting.errorSlice?.includes("\x1b["), "ANSI escape codes must be stripped from errorSlice");
+    assert.ok(readFileSync(join(dir, "src/core/errors.ts"), "utf8").includes("opts?: { maxIssues?: number }"), "valid edit must stay committed");
+
+    // 10d. Target file error with ANSI codes -> strip ANSI AND strictly rollback
+    const trTargetErr = await runTransform(
+      dir,
+      {
+        op: "ADD_GUARD_CLAUSE",
+        file: "src/core/errors.ts",
+        symbol: "prettifyError",
+        condition: "!error",
+        returnExpr: '""',
+      },
+      `node -e "console.error(String.fromCharCode(27) + '[31mTypeError' + String.fromCharCode(27) + '[0m src/core/errors.ts:19:5'); process.exit(1);"`
+    );
+    assert.equal(trTargetErr.ok, false);
+    assert.ok(trTargetErr.summaryLine.includes("rolledBack=true"), trTargetErr.summaryLine);
+    assert.ok(!trTargetErr.errorSlice?.includes("\x1b["), "ANSI escape codes must be stripped from errorSlice");
+    assert.ok(!readFileSync(join(dir, "src/core/errors.ts"), "utf8").includes('if (!error) return "";'), "target error must roll back");
   });
 
   console.log("PASS v5-compiler: features, 4-class router, lossless dict, IR codec, 4 AST primitives, macro cache, speculative evaluator, packet/transform, MCP v5 profile");

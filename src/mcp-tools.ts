@@ -199,7 +199,7 @@ let cachedToolSchemaHash: string | undefined;
 export const V5_TOOL_DEFINITIONS: readonly V3ToolDefinition[] = [
   {
     name: "gf_packet",
-    description: "Compile task into <=2000-tok IR packet + route + AST primitive schema.",
+    description: "Compile task to budgeted IR packet (PRIMITIVE_AST includes target body + testAnchor). Skip reading SKILL.md or sed; pass ops + verifyCmd straight to gf_transform.",
     inputSchema: {
       type: "object",
       properties: {
@@ -215,7 +215,7 @@ export const V5_TOOL_DEFINITIONS: readonly V3ToolDefinition[] = [
   },
   {
     name: "gf_transform",
-    description: "Apply AST micro-op(s) + contract-guard + verify; returns 1-line PASS or minimal error.",
+    description: "Atomically apply ops (ADD_OPT_PARAM+bodyPatch, ADD_TEST_CASE w/ testName or test(...) in code) + contract-guard + verifyCmd; rollback on target error, 1-line PASS.",
     inputSchema: {
       type: "object",
       properties: {
