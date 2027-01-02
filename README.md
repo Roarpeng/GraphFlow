@@ -9,7 +9,7 @@
 
 **The local Code-Change Compiler for AI coding agents — v5.1.0.** Zero code egress, **226 wire tokens** default MCP surface, native Rust `oxc-parser` + 8-core parallel engine, **11 languages**, and a deterministic change gate across **22 hosts**.
 
-> **TL;DR for reviewers & engineers:** Instead of paying an LLM to read whole files, guess line numbers, JSON-escape patches, and repeat identical edits across 30 files, GraphFlow turns routine edits into **0-token deterministic AST ops (`−100%`)**, packs complex edits into **1-shot self-sufficient IR packets (`−90%` to `−97%` tokens, `−36%` to `−71%` cost)**, and executes **500-file atomic batch transforms in `484 ms` (`0.97 ms/file`)** on a laptop CPU — without touching LLM thinking settings or adding host-specific hacks.
+> GraphFlow replaces repeated whole-file reads, line-number guessing, JSON-escaped patches, and repetitive multi-file edits with **0-token deterministic AST ops (`−100%`)**, **1-shot self-sufficient IR packets (`−90%` to `−97%` tokens, `−36%` to `−71%` cost)**, and **500-file atomic batch transforms in `484 ms` (`0.97 ms/file`)** — all locally, without modifying LLM thinking settings or adding host-specific logic.
 
 - **−90% to −100% tokens on held-out A/B benchmarks** across real repositories (`honojs/hono`, `unjs/ufo`), greenfield 0→1 tasks, and 15–50 file refactors — full native reasoning intact (`deepseek-flash`).
 - **55.9× faster batch AST engine** via native Rust `oxc-parser@0.165.1` (`rawTransfer: true`), an 8-core persistent `.unref()` worker pool (**`42.7 MB/s`** warm — **4.45× faster than bare `ts.createSourceFile`**), and single-transaction atomic commits.
@@ -38,16 +38,16 @@ flowchart LR
 
 ---
 
-## Reproducible Held-Out A/B Benchmarks
+## A/B Benchmarks
 
-Every number below comes from isolated A/B runs with **strict fairness rules** — built to survive skeptical review:
+Measured across isolated A/B runs with:
 
-- **Zero host-specific optimization:** Same generic MCP server and CLI across all hosts.
-- **Zero LLM config tampering:** `deepseek-flash` ran with its **full native reasoning chain enabled** (no thinking disabled, no temperature/prompt tricks).
-- **Held-out task rotation:** Real third-party repos (`honojs/hono`, `unjs/ufo`), greenfield 0→1 libraries, cross-file refactors, and 15–50 file migrations across **TS, Python, Go, Rust, C#, C++, and Java**.
-- **Independent hidden graders & live compilers:** Node `v24.12.0`, Python `3.14.6`, Go `1.27.5`, Rust GNU `1.101.0`, `.NET SDK 8.0.423`, MinGW-W64 `g++ 16.2.0`, and OpenJDK `21.0.13.1`.
-- **Three arms measured against Baseline (B = vanilla coding agent without GraphFlow):**
-  - **A1 (v5 MCP inside heavy host):** Same agent loop with GraphFlow's 2 default MCP tools (`gf_packet`, `gf_transform`).
+- **Host-agnostic tooling:** Identical MCP server and CLI across all hosts.
+- **Unmodified LLM configuration:** `deepseek-flash` with full native reasoning enabled.
+- **Held-out task rotation:** Real repositories (`honojs/hono`, `unjs/ufo`), greenfield 0→1 libraries, cross-file refactors, and 15–50 file migrations across **TS, Python, Go, Rust, C#, C++, and Java**.
+- **Independent hidden tests & live compilers:** Node `v24.12.0`, Python `3.14.6`, Go `1.27.5`, Rust GNU `1.101.0`, `.NET SDK 8.0.423`, MinGW-W64 `g++ 16.2.0`, and OpenJDK `21.0.13.1`.
+- **Arms compared against Baseline (B = vanilla coding agent without GraphFlow):**
+  - **A1 (v5 MCP in host):** Same agent loop with GraphFlow's 2 default MCP tools (`gf_packet`, `gf_transform`).
   - **A2 (Stateless `v5 solve`):** Direct single-envelope compiler loop using GraphFlow's escape-free DSL.
   - **A3 (L0 Deterministic / Team Recipe Replay):** Zero-LLM AST synthesis or SHA-256 recipe pack replay (`0` tokens, `\$0.00`).
 
@@ -73,10 +73,10 @@ Every number below comes from isolated A/B runs with **strict fairness rules** �
 | **40-file Go migration** (`go 1.27.5`) | *(baseline)* | **−62.3% tok** (0 native tools) | **−94.6% tok** · **−9.6% cost** | **0 tok (−100%)** · **2.81s** |
 | **4-lang Team Recipe Pack** (TS+Py+Go+Rust live) | *(baseline)* | — | — | **0 tok (−100%)** · **2.94s** (4/4 live pass) |
 
-> **Honest Trade-Offs & Boundaries (No Cherry-Picking):**
-> - **Why A1 sometimes uses more tokens on tiny single-file fixtures (`TextHelper.cs`, `StringUtil.java`):** Heavy coding hosts carry a fixed per-turn system prompt. When the agent finishes a tiny file in 1 extra turn or falls back to native `read`, that host tax outweighs the slice savings. A1 shines on **large files (`honojs/hono`, `unjs/ufo`) and multi-file batches (40-file Go `−62.3%`)**; **A2 (`v5 solve`) and A3 (L0/Recipe)** eliminate the host loop tax and deliver consistent **`−88%` to `−100%` tokens** and **`−28%` to `−100%` cost** even on small tasks.
-> - **Platform honesty:** TS/JS, Python, Go, Rust, C/C++, C#, and Java are live-compiled in our Windows benchmark suite. **Kotlin, Swift, and Objective-C** are verified end-to-end at the AST / IR / L0 / fanout layer (`ast-only`); iOS/Xcode compilation requires macOS.
-> - **Note on `deepseek-flash` pricing:** Output + reasoning tokens cost more per million than cached input tokens, which is why **token reduction** (`−95%`) is higher than **dollar cost reduction** (`−45%` to `−71%`) — we always report both.
+> **Scope & Trade-Offs:**
+> - **A1 inside heavy hosts:** On tiny single-file fixtures (`TextHelper.cs`, `StringUtil.java`), the host's fixed per-turn system prompt can outweigh AST slice savings if an extra turn occurs. A1 delivers the largest gains on **large files (`honojs/hono`, `unjs/ufo`) and multi-file batches (40-file Go `−62.3%`)**; **A2 (`v5 solve`) and A3 (L0/Recipe)** remove the host loop overhead and consistently achieve **`−88%` to `−100%` tokens** and **`−28%` to `−100%` cost**.
+> - **Platform coverage:** TS/JS, Python, Go, Rust, C/C++, C#, and Java are live-compiled in CI/local benchmarks on Windows. **Kotlin, Swift, and Objective-C** run through the AST / IR / L0 / fanout pipeline (`ast-only` on Windows; iOS/Xcode compilation requires macOS).
+> - **Pricing note:** `deepseek-flash` prices output and reasoning tokens higher than cached input tokens, so token reductions (`−95%`) exceed dollar cost reductions (`−45%` to `−71%`). Both metrics are reported above.
 
 ---
 
@@ -97,11 +97,11 @@ Measured on the same machine (`13th Gen Intel Core i7-13700H`, 8 logical cores @
 | **Single-core `analyzeSourceFile`** (158 files / 3.03 MB) | 503.7 ms (`5.8 MB/s`) | **202.0 ms (`15.0 MB/s`)** | **2.5×** | Native Rust `oxc-parser@0.165.1` (`rawTransfer: true`); pure TS warm = **`93.1 ms / 32.5 MB/s`** |
 | **IR codec** (`ast-engine.ts`, 133 KB) | 11.2 ms (`11.8 MB/s`) | **5.0 ms (`26.7 MB/s`)** | **2.3×** | Zero-copy `oxcParseRaw` AST folding (peak `4.2 ms / 31.6 MB/s`) |
 
-*Cold note:* First-ever spawn of the 8-worker pool takes `229.1 ms` (still 2.2× faster than the old single-core baseline `503.7 ms`); workers are `.unref()`'d so CLI exits never hang.
+*Cold note:* First-ever spawn of the 8-worker pool takes `229.1 ms` (still 2.2× faster than the prior single-core baseline `503.7 ms`); workers are `.unref()`'d so CLI exits never hang.
 
 ---
 
-## 60-Second Quick Start (Try It Yourself)
+## Quick Start
 
 ```bash
 npm install -g @roarpeng/graphflow   # Node 18+ (precompiled Rust oxc-parser included)

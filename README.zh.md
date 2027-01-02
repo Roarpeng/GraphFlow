@@ -9,7 +9,7 @@
 
 **面向 AI 编码时代的本地代码变更编译器（Code-Change Compiler）—— v5.1.0。** 零代码外泄、默认仅 **2 个 MCP 工具（`226 wire tokens`）**、原生 Rust `oxc-parser` + **8 核并行引擎**、覆盖 **11 大编程语言**与 **22 款主流 Agent**，内置确定性变更门禁与跨 Agent 会话总线。
 
-> **给评测者与技术大佬的一句话总结：** 传统 AI 编码工具把大量 Token 浪费在「整文件反复读、脑算行号、JSON 转义报错、30 个文件重复编辑」上。GraphFlow v5.1 把确定性修改直接编译成 **0 Token 本地 AST 操作（−100%）**，把复杂需求压缩成 **1 轮自足 IR 信封 + 无转义 DSL（−90% 至 −97% Token，−36% 至 −71% 成本）**，并在普通笔记本 CPU 上实现 **500 文件原子批量改写 `484 ms`（`0.97 ms/file`）**——**不关闭思考链、不改 LLM 参数、零宿主特化**。
+> GraphFlow 将传统 AI 编码循环中的「整文件反复读、脑算行号、JSON 转义报错、多文件重复编辑」替换为 **0 Token 确定性 AST 操作（−100%）**、**1 轮自足 IR 信封与无转义 DSL（−90% 至 −97% Token，−36% 至 −71% 成本）**，以及 **500 文件原子批量改写 `484 ms`（`0.97 ms/file`）**——全部本地运行，不关闭 LLM 思考链，不修改模型参数，零宿主特化。
 
 - **盲测 Held-Out A/B 实测 −90% 至 −100% Token**：覆盖真实开源仓（`honojs/hono`、`unjs/ufo`）、0→1 绿地项目与 15–50 文件批量迁移，全程保留 `deepseek-flash` 原生完整思考链。
 - **批量 AST 引擎提速 55.9×**：原生 Rust `oxc-parser@0.165.1`（零拷贝 `rawTransfer: true`）+ 8 核常驻 `.unref()` 线程池（热态 **`42.7 MB/s`**，**比裸 `ts.createSourceFile` 快 4.45×**）+ 单事务原子落盘。
@@ -38,15 +38,15 @@ flowchart LR
 
 ---
 
-## 可复现的 Held-Out A/B 实测（经得起挑刺的公平协议）
+## Held-Out A/B 实测数据
 
-以下全部数据来自严格隔离的真实 A/B 实验：
+测试条件：
 
-- **零宿主特化**：没有任何针对 OpenCode 或特定 IDE 的 hack，全部走通用 MCP / CLI。
-- **零 LLM 配置作弊**：`deepseek-flash` 全程保留**完整原生思考链**（未关闭思考、未改温度、未做题库针对性提示词）。
-- **持续轮换 Held-Out 题库**：真实开源仓 `honojs/hono`、`unjs/ufo`、0→1 绿地库、跨文件重构、15–50 文件批量迁移，横跨 **TS、Python、Go、Rust、C#、C++、Java**。
-- **独立隐藏测试 + 7 大真机编译器判分**：Node `v24.12.0`、Python `3.14.6`、Go `1.27.5`、Rust GNU `1.101.0`、`.NET SDK 8.0.423`、MinGW-W64 `g++ 16.2.0`、OpenJDK `21.0.13.1`。
-- **三组对照（基线 B = 不装 GraphFlow 的原生 Agent）**：
+- **零宿主特化**：全部宿主使用同一套通用 MCP 服务与 CLI。
+- **未改动 LLM 配置**：`deepseek-flash` 完整保留原生思考链。
+- **轮换 Held-Out 题库**：真实开源仓 `honojs/hono`、`unjs/ufo`、0→1 绿地库、跨文件重构、15–50 文件批量迁移，覆盖 **TS、Python、Go、Rust、C#、C++、Java**。
+- **独立隐藏测试 + 7 大真机编译器**：Node `v24.12.0`、Python `3.14.6`、Go `1.27.5`、Rust GNU `1.101.0`、`.NET SDK 8.0.423`、MinGW-W64 `g++ 16.2.0`、OpenJDK `21.0.13.1`。
+- **三组对照（基线 B = 未安装 GraphFlow 的原生 Agent）**：
   - **A1（重型宿主内挂载 v5 MCP）**：同宿主内仅挂载 GraphFlow 默认 2 个 MCP 工具（`gf_packet`、`gf_transform`）。
   - **A2（无状态直连 `v5 solve`）**：单信封直连编译循环 + 无转义 DSL。
   - **A3（L0 确定性 / 团队配方包重放）**：0 LLM Token（`\$0.00`）。
@@ -73,10 +73,10 @@ flowchart LR
 | **40 文件 Go 批量迁移**（`go 1.27.5`） | *（基线）* | **−62.3% tok**（0 原生工具） | **−94.6% tok** · **−9.6% 成本** | **0 tok（−100%）** · **2.81s** |
 | **四语言团队配方包**（TS+Py+Go+Rust 真编译） | *（基线）* | — | — | **0 tok（−100%）** · **2.94s**（4/4 真过） |
 
-> **坦诚披露边界与权衡（拒绝只报喜不报忧）：**
-> - **为何 A1 在极小单文件上偶尔多耗 Token（如 `TextHelper.cs`、`StringUtil.java`）？** 重型 Agent 宿主每轮都携带固定系统提示词；若模型多走 1 轮或回退调用原生 `read`，宿主的固定开销会抵消切片收益。A1 的甜点区在**中大文件（`honojs/hono`、`unjs/ufo`）与批量重构（40 文件 Go `−62.3%`）**；而 **A2（`v5 solve`）与 A3（L0/配方重放）**彻底绕开宿主循环税，稳定打出 **−88% 至 −100% Token** 与 **−28% 至 −100% 成本**。
-> - **平台诚实说明**：TS/JS、Python、Go、Rust、C/C++、C#、Java 均已完成真机编译器验收；**Kotlin、Swift、Objective-C** 在 Windows 上完成 AST / IR / L0 / Fanout 校验（`ast-only`），iOS/Xcode 真编译需 macOS。
-> - **为何 Token 降幅（−95%）高于账单降幅（−45% 至 −71%）？** 因为 `deepseek-flash` 的输出与思考 Token 单价远高于缓存命中输入；我们坚持**同时公布 Token 与真实美元成本**。
+> **适用边界与权衡：**
+> - **A1（重型宿主内挂载 MCP）**：在极小单文件任务（如 `TextHelper.cs`、`StringUtil.java`）中，宿主每轮固定的系统提示词开销可能在多一轮往返时抵消切片收益。A1 主要在**中大文件（`honojs/hono`、`unjs/ufo`）与批量重构（40 文件 Go `−62.3%`）**上收益显著；**A2（`v5 solve`）与 A3（L0/配方重放）**绕开宿主循环开销，稳定实现 **−88% 至 −100% Token** 与 **−28% 至 −100% 成本**。
+> - **平台覆盖**：TS/JS、Python、Go、Rust、C/C++、C#、Java 均已在 Windows 上通过真机编译器验证；**Kotlin、Swift、Objective-C** 已打通 AST / IR / L0 / Fanout 流水线（`ast-only`，iOS/Xcode 真编译需 macOS）。
+> - **计费说明**：`deepseek-flash` 的输出与思考 Token 单价高于缓存命中输入，因此 Token 降幅（−95%）高于账单降幅（−45% 至 −71%），上表同时列出两者。
 
 ---
 
@@ -97,11 +97,11 @@ flowchart LR
 | **单核 `analyzeSourceFile`**（158 文件 / 3.03 MB） | 503.7 ms（`5.8 MB/s`） | **202.0 ms（`15.0 MB/s`）** | **2.5×** | 原生 Rust `oxc-parser@0.165.1`（`rawTransfer: true`）；纯 TS 热态 **`93.1 ms / 32.5 MB/s`** |
 | **IR 编码**（`ast-engine.ts`，133 KB） | 11.2 ms（`11.8 MB/s`） | **5.0 ms（`26.7 MB/s`）** | **2.3×** | 零拷贝 `oxcParseRaw` AST 折叠（峰值 `4.2 ms / 31.6 MB/s`） |
 
-*冷启动诚实说明：* 8 核线程池首次冷拉起耗时 `229.1 ms`（仍比旧版单核 `503.7 ms` 快 2.2×）；线程已设 `.unref()`，绝不阻塞 CLI 退出。
+*冷启动说明：* 8 核线程池首次冷拉起耗时 `229.1 ms`（仍比旧版单核 `503.7 ms` 快 2.2×）；线程已设 `.unref()`，绝不阻塞 CLI 退出。
 
 ---
 
-## 60 秒快速上手（评测者即刻复现）
+## 快速开始
 
 ```bash
 npm install -g @roarpeng/graphflow   # Node 18+（内置 19 平台预编译 Rust oxc-parser）
