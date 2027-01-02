@@ -2,9 +2,9 @@
   "name": "graphflow",
   "publisher": "roarpeng",
   "displayName": "GraphFlow Token-First Surgical Engine",
-  "description": "Deterministic change gate, cross-agent session bus, repository immune system, and Token-First surgical engine (true AST for TS/JS, Python, Go, Rust, C/C++, C#) for AI coding agents across 22 hosts.",
+  "description": "Local Code-Change Compiler (v5.1): native Rust oxc-parser, 8-core parallel engine, 11 languages (TS/JS, Python, Go, Rust, C/C++, C#, Java, Kotlin, Swift, ObjC), change gate & cross-agent session bus across 22 hosts.",
   "icon": "media/graphflow.png",
-  "version": "5.0.2",
+  "version": "5.1.0",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

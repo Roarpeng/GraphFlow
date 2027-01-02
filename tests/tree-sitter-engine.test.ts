@@ -220,13 +220,19 @@ function main(): void {
     // 2. Env gating: true-AST by default when bindings exist; GRAPHFLOW_TREE_SITTER=0 forces structural.
     runTest("2) default uses tree-sitter when available; env=0 forces structural", () => {
       delete process.env.GRAPHFLOW_TREE_SITTER;
+      delete process.env.GRAPHFLOW_OXC;
       assertEqual(analyzeSourceFile("a.py", PY_SOURCE).engine, "tree-sitter", "Python default tree-sitter");
       assertEqual(analyzeSourceFile("a.go", GO_SOURCE).engine, "tree-sitter", "Go default tree-sitter");
       assertEqual(analyzeSourceFile("a.rs", RS_SOURCE).engine, "tree-sitter", "Rust default tree-sitter");
       assertEqual(analyzeSourceFile("a.c", C_SOURCE).engine, "tree-sitter", "C default tree-sitter");
       assertEqual(analyzeSourceFile("a.cpp", CPP_SOURCE).engine, "tree-sitter", "C++ default tree-sitter");
       assertEqual(analyzeSourceFile("a.cs", CS_SOURCE).engine, "tree-sitter", "C# default tree-sitter");
-      assertEqual(analyzeSourceFile("a.ts", "export function f(): void {}\n").engine, "babel", "TS babel");
+      const tsDefaultEngine = analyzeSourceFile("a.ts", "export function f(): void {}\n").engine;
+      assertTrue(tsDefaultEngine === "oxc" || tsDefaultEngine === "babel", `TS default engine oxc/babel (got ${tsDefaultEngine})`);
+
+      process.env.GRAPHFLOW_OXC = "0";
+      assertEqual(analyzeSourceFile("a.ts", "export function f(): void {}\n").engine, "babel", "TS forced babel");
+      delete process.env.GRAPHFLOW_OXC;
 
       process.env.GRAPHFLOW_TREE_SITTER = "0";
       assertEqual(analyzeSourceFile("a.py", PY_SOURCE).engine, "structural", "Python forced structural");
@@ -243,7 +249,8 @@ function main(): void {
       assertEqual(analyzeSourceFile("a.c", C_SOURCE).engine, "tree-sitter", "C opt-in tree-sitter");
       assertEqual(analyzeSourceFile("a.cpp", CPP_SOURCE).engine, "tree-sitter", "C++ opt-in tree-sitter");
       assertEqual(analyzeSourceFile("a.cs", CS_SOURCE).engine, "tree-sitter", "C# opt-in tree-sitter");
-      assertEqual(analyzeSourceFile("a.ts", "export function f(): void {}\n").engine, "babel", "TS still babel");
+      const tsOptInEngine = analyzeSourceFile("a.ts", "export function f(): void {}\n").engine;
+      assertTrue(tsOptInEngine === "oxc" || tsOptInEngine === "babel", `TS still oxc/babel (got ${tsOptInEngine})`);
     });
 
     // 3. Python: imports, decorated class, fields, method parentClass, params, member call.

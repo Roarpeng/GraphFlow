@@ -2,11 +2,13 @@
 /**
  * GraphFlow 3.1 — Ultra-Lean MCP Server (`src/mcp-server.ts`)
  *
- * Exposes the 4 Token-First Surgical Tools (`gf_read`, `gf_edit`, `gf_exec`, `gf_macro`).
+ * Exposes the 2 default v5 Code Change Compiler tools (`gf_packet`, `gf_transform`);
+ * set `GRAPHFLOW_MCP_PROFILE=v3` (or `v4`/`legacy`) to fall back to the 4 legacy surgical tools.
  */
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { fileURLToPath } from "node:url";
 import {
   CallToolRequestSchema,
   ErrorCode,
@@ -68,6 +70,34 @@ export interface ToolDefinition {
 }
 
 const TOOL_GOVERNANCE: Record<string, { annotations: ToolAnnotations; _meta: ToolGovernanceMeta }> = {
+  gf_packet: {
+    annotations: {
+      title: "GraphFlow v5 Task Compiler (Budgeted IR Packet)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    _meta: {
+      "graphflow/risk": "R0",
+      "graphflow/capabilities": ["filesystem.read"],
+      "graphflow/writeScope": "none",
+    },
+  },
+  gf_transform: {
+    annotations: {
+      title: "GraphFlow v5 Atomic Transform (AST Ops + Guard + Verify)",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    _meta: {
+      "graphflow/risk": "R1",
+      "graphflow/capabilities": ["filesystem.read", "filesystem.write", "process.exec"],
+      "graphflow/writeScope": "caller-path",
+    },
+  },
   gf_read: {
     annotations: {
       title: "GraphFlow Surgical Read (AST Skeleton & Symbol Slice)",
@@ -147,7 +177,8 @@ export function getV3ToolDefinitions(): ToolDefinition[] {
 }
 
 /**
- * Wire-optimal definitions sent on `tools/list` (~459 tokens for all 4 tools).
+ * Wire-optimal definitions sent on `tools/list` (default v5: 2 tools, ~240 tokens).
+ * Legacy profile (`GRAPHFLOW_MCP_PROFILE=v3|v4`) exposes the 4 surgical tools (~459 tokens).
  * The richer `getV3ToolDefinitions()` keeps titles/annotations/`_meta` for API
  * consumers that need governance metadata; MCP clients do not, and the extra
  * fields nearly double the per-turn schema tax.
@@ -179,6 +210,8 @@ export interface ExecuteToolCallOptions {
   elicit?: ElicitFn;
   /** Overrides `ELICIT_TIMEOUT_MS`. */
   elicitTimeoutMs?: number;
+  /** Workspace root discovered via MCP `roots/list` when the tool call omits `rootDir`. */
+  defaultRootDir?: string;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -190,8 +223,8 @@ export async function executeToolCall(
 ): Promise<ToolCallResponse & { structuredContent: Record<string, unknown> }> {
   const args = call.arguments ?? {};
   const envRoot = process.env.GRAPHFLOW_WORKSPACE_ROOT?.trim();
-  const fallbackRoot = envRoot || process.cwd();
-  const resolveOpts: SmartWorkspaceResolveOptions = { preferActiveLease: !envRoot };
+  const fallbackRoot = envRoot || options.defaultRootDir || process.cwd();
+  const resolveOpts: SmartWorkspaceResolveOptions = { preferActiveLease: !envRoot && !options.defaultRootDir };
 
   let response = await executeToolCallWithEscalation(call.name, args, fallbackRoot, resolveOpts);
   // A change the policy will not write without a human (ELICIT) is on disk as a proposal
@@ -404,13 +437,39 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     }
   );
 
+  // Cache first file:// workspace root reported by the MCP client via standard `roots/list`
+  let cachedMcpRoot: string | undefined;
+  let rootsChecked = false;
+  const resolveClientRoot = async (args: Record<string, unknown>): Promise<string | undefined> => {
+    if (typeof args.rootDir === "string" && args.rootDir.trim().length > 0) return undefined;
+    if (cachedMcpRoot) return cachedMcpRoot;
+    if (rootsChecked) return undefined;
+    rootsChecked = true;
+    if (sdkServer.getClientCapabilities()?.roots === undefined) return undefined;
+    try {
+      const res = await Promise.race([
+        sdkServer.listRoots(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000)),
+      ]);
+      const firstUri = res?.roots?.find((r) => typeof r.uri === "string" && r.uri.startsWith("file://"))?.uri;
+      if (firstUri) {
+        cachedMcpRoot = fileURLToPath(firstUri);
+        return cachedMcpRoot;
+      }
+    } catch {
+      // Client does not answer roots/list — fall back silently
+    }
+    return undefined;
+  };
+
   // A confirmation dialog needs a server-to-client request, which only a real transport can
   // carry, and a client that declared the capability in its initialization handshake.
-  const callOptions = (): ExecuteToolCallOptions => ({
+  const callOptions = (defaultRootDir?: string): ExecuteToolCallOptions => ({
     ...(sdkServer.getClientCapabilities()?.elicitation !== undefined
       ? { elicit: (params: ElicitRequestParams) => sdkServer.elicitInput(params) }
       : {}),
     ...(options.elicitTimeoutMs !== undefined ? { elicitTimeoutMs: options.elicitTimeoutMs } : {}),
+    ...(defaultRootDir ? { defaultRootDir } : {}),
   });
 
   sdkServer.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
@@ -424,10 +483,11 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     if (!name) {
       throw new McpError(ErrorCode.InvalidParams, "Missing tool name");
     }
+    const defaultRootDir = await resolveClientRoot(args);
     // Newer SDK CallToolRequest handler signatures type the result against the
     // full ServerResult union (tasks et al.); our shape satisfies the wire
     // contract, so assert through it.
-    const result = await executeToolCall({ name, arguments: args }, callOptions());
+    const result = await executeToolCall({ name, arguments: args }, callOptions(defaultRootDir));
     return result as unknown as import("@modelcontextprotocol/sdk/types.js").CallToolResult;
   });
 

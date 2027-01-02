@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ensureGraphflowDir } from "./graphflow-dir.js";
+import { readFilesParallel, writeFilesParallel } from "./parallel-engine.js";
 import type { PolicyDecision } from "./policy-engine.js";
 
 export const contentSha256 = (value: string): string =>
@@ -47,16 +48,20 @@ export interface TransactionOutcome {
 
 const TTL_MS = 30 * 60_000;
 
-function safeTarget(rootDir: string, file: string): string | undefined {
+function safeTargetWithRoot(realRoot: string, file: string): string | undefined {
   if (!file || isAbsolute(file)) return undefined;
-  const root = realpathSync(rootDir);
-  const target = resolve(root, file);
-  const rel = relative(root, target);
+  const target = resolve(realRoot, file);
+  const rel = relative(realRoot, target);
   if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel) || !existsSync(target)) return undefined;
   const realTarget = realpathSync(target);
-  const realRel = relative(root, realTarget);
+  const realRel = relative(realRoot, realTarget);
   if (!realRel || realRel === ".." || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) return undefined;
   return target;
+}
+
+function safeTarget(rootDir: string, file: string): string | undefined {
+  if (!file || isAbsolute(file)) return undefined;
+  return safeTargetWithRoot(realpathSync(rootDir), file);
 }
 
 function transactionDir(rootDir: string): string {
@@ -122,6 +127,103 @@ export function readEditProposalWrites(rootDir: string, id: string): ProposedWri
     return Array.isArray(parsed.writes) && parsed.writes.length > 0 ? parsed.writes : undefined;
   } catch {
     return undefined;
+  }
+}
+
+function committedIndexPath(rootDir: string): string {
+  return join(transactionDir(rootDir), "committed-index.json");
+}
+
+interface CommittedIndexEntry {
+  id: string;
+  committedAt: number;
+  rolledBack?: boolean;
+  restores?: string;
+}
+
+interface CommittedIndex {
+  version: 1;
+  lastCommittedAt: number;
+  entries: CommittedIndexEntry[];
+}
+
+function rebuildCommittedIndex(dir: string): CommittedIndex {
+  const entries: CommittedIndexEntry[] = [];
+  let lastCommittedAt = 0;
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith(".committed.json")) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(join(dir, name), "utf8")) as Partial<CommittedTransaction>;
+      if (typeof parsed.id === "string" && Array.isArray(parsed.writes)) {
+        const committedAt = typeof parsed.committedAt === "number" ? parsed.committedAt : 0;
+        if (committedAt > lastCommittedAt) lastCommittedAt = committedAt;
+        entries.push({
+          id: parsed.id,
+          committedAt,
+          ...(parsed.rolledBack ? { rolledBack: true } : {}),
+          ...(typeof parsed.restores === "string" && parsed.restores ? { restores: parsed.restores } : {}),
+        });
+      }
+    } catch {
+      /* ignore corrupt snapshot */
+    }
+  }
+  entries.sort((a, b) => b.committedAt - a.committedAt);
+  return { version: 1, lastCommittedAt, entries };
+}
+
+function loadCommittedIndex(dir: string): CommittedIndex {
+  const idxPath = join(dir, "committed-index.json");
+  let committedCount = 0;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (name.endsWith(".committed.json")) committedCount += 1;
+    }
+  } catch {
+    return { version: 1, lastCommittedAt: 0, entries: [] };
+  }
+  if (existsSync(idxPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(idxPath, "utf8")) as Partial<CommittedIndex>;
+      if (
+        parsed?.version === 1 &&
+        typeof parsed.lastCommittedAt === "number" &&
+        Array.isArray(parsed.entries) &&
+        parsed.entries.length === committedCount
+      ) {
+        return { version: 1, lastCommittedAt: parsed.lastCommittedAt, entries: parsed.entries };
+      }
+    } catch {
+      /* fall through to rebuild */
+    }
+  }
+  const rebuilt = rebuildCommittedIndex(dir);
+  try {
+    writeJsonAtomic(idxPath, rebuilt);
+  } catch {
+    /* non-fatal */
+  }
+  return rebuilt;
+}
+
+function markIndexRolledBack(rootDir: string, id: string): void {
+  const dir = transactionDir(rootDir);
+  if (!existsSync(dir)) return;
+  const idx = loadCommittedIndex(dir);
+  let changed = false;
+  for (const entry of idx.entries) {
+    if (entry.id === id) {
+      entry.rolledBack = true;
+      changed = true;
+      break;
+    }
+  }
+  if (changed) {
+    try {
+      writeJsonAtomic(committedIndexPath(rootDir), idx);
+    } catch {
+      /* non-fatal */
+    }
   }
 }
 
@@ -211,20 +313,33 @@ export function prepareEditTransaction(
     message: `PREPARED [${id}] ${writes.length} file(s); commit with proposalId before expiry.` };
 }
 
-export function commitEditTransaction(rootDir: string, id: string, hooks?: { beforeWrite?: (file: string, index: number) => void }): TransactionOutcome {
-  const path = proposalPath(rootDir, id);
-  if (!existsSync(path)) return { status: "REJECTED", changedFiles: [], message: `REJECTED [proposal-not-found] ${id}` };
-  const proposal = JSON.parse(readFileSync(path, "utf8")) as Proposal;
-  if (!Array.isArray(proposal.writes) || proposal.writes.length === 0 ||
-      new Set(proposal.writes.map((w) => w.file)).size !== proposal.writes.length ||
-      proposal.writes.some((w) => !safeTarget(rootDir, w.file))) {
+function commitProposalCore(
+  rootDir: string,
+  proposal: Proposal,
+  proposalFileToDelete?: string,
+  hooks?: { beforeWrite?: (file: string, index: number) => void }
+): TransactionOutcome {
+  const id = proposal.id;
+  if (!Array.isArray(proposal.writes) || proposal.writes.length === 0) {
     return { status: "REJECTED", changedFiles: [], message: `REJECTED [unsafe-proposal] ${id}` };
   }
-  if (Date.now() - proposal.createdAt > TTL_MS) {
-    rmSync(path);
-    return { status: "REJECTED", changedFiles: [], message: `REJECTED [proposal-expired] ${id}` };
+  const realRoot = realpathSync(rootDir);
+  const seenFiles = new Set<string>();
+  const resolvedTargets = new Map<string, string>();
+  for (const w of proposal.writes) {
+    if (seenFiles.has(w.file)) {
+      return { status: "REJECTED", changedFiles: [], message: `REJECTED [unsafe-proposal] ${id}` };
+    }
+    const target = safeTargetWithRoot(realRoot, w.file);
+    if (!target) {
+      return { status: "REJECTED", changedFiles: [], message: `REJECTED [unsafe-proposal] ${id}` };
+    }
+    seenFiles.add(w.file);
+    resolvedTargets.set(w.file, target);
   }
-  const lock = join(transactionDir(rootDir), "commit.lock");
+  const txDir = transactionDir(rootDir);
+  mkdirSync(txDir, { recursive: true });
+  const lock = join(txDir, "commit.lock");
   try { mkdirSync(lock); } catch {
     try {
       if (Date.now() - statSync(lock).mtimeMs > 60_000) {
@@ -236,24 +351,46 @@ export function commitEditTransaction(rootDir: string, id: string, hooks?: { bef
   try {
     const unresolved = recoverEditTransactions(rootDir, true);
     if (unresolved.length > 0) return { status: "RECOVERABLE_FAILURE", recoveryId: unresolved[0]!, changedFiles: [], message: `RECOVERABLE_FAILURE [${unresolved.join(", ")}] manual recovery needed.` };
-    const stale = proposal.writes.filter((w) => currentHash(rootDir, w.file) !== contentSha256(w.before));
-    if (stale.length > 0) return { status: "STALE_BASELINE", changedFiles: [], message: `STALE_BASELINE [${stale.map((w) => w.file).join(", ")}] proposal did not overwrite changed files.` };
+    const beforeHashes = new Map<string, string>();
+    const stale: string[] = [];
+    for (const w of proposal.writes) {
+      const target = resolvedTargets.get(w.file)!;
+      const expected = contentSha256(w.before);
+      beforeHashes.set(w.file, expected);
+      const diskHash = contentSha256(readFileSync(target, "utf8"));
+      if (diskHash !== expected) stale.push(w.file);
+    }
+    if (stale.length > 0) return { status: "STALE_BASELINE", changedFiles: [], message: `STALE_BASELINE [${stale.map((f) => f).join(", ")}] proposal did not overwrite changed files.` };
     const journal = journalPath(rootDir, id);
     writeJsonAtomic(journal, proposal);
     try {
       for (const [index, write] of proposal.writes.entries()) {
-        if (currentHash(rootDir, write.file) !== contentSha256(write.before)) throw new Error(`STALE_BASELINE ${write.file}`);
-        hooks?.beforeWrite?.(write.file, index);
-        writeFileSync(safeTarget(rootDir, write.file)!, write.after, "utf8");
+        const target = resolvedTargets.get(write.file)!;
+        if (hooks?.beforeWrite) {
+          if (contentSha256(readFileSync(target, "utf8")) !== beforeHashes.get(write.file)) {
+            throw new Error(`STALE_BASELINE ${write.file}`);
+          }
+          hooks.beforeWrite(write.file, index);
+        }
+        writeFileSync(target, write.after, "utf8");
       }
-      // Keep the snapshot `graphflow rollback` needs. The journal is only for crash
-      // recovery and must still disappear so `recoverEditTransactions` ignores it.
-      // Two commits can land in the same millisecond; `rollback --last` must still order them.
-      writeJsonAtomic(committedPath(rootDir, id), { ...proposal,
-        committedAt: Math.max(Date.now(), ...listCommittedTransactions(rootDir).map((record) => record.committedAt + 1)) });
+      // O(1) monotonic timestamp & retention pruning via lightweight committed-index.json
+      const idx = loadCommittedIndex(txDir);
+      const committedAt = Math.max(Date.now(), idx.lastCommittedAt + 1);
+      writeJsonAtomic(committedPath(rootDir, id), { ...proposal, committedAt });
+      idx.lastCommittedAt = committedAt;
+      idx.entries.unshift({
+        id,
+        committedAt,
+        ...(proposal.restores ? { restores: proposal.restores } : {}),
+      });
+      while (idx.entries.length > MAX_COMMITTED_RECORDS) {
+        const removed = idx.entries.pop();
+        if (removed) rmSync(committedPath(rootDir, removed.id), { force: true });
+      }
+      writeJsonAtomic(join(txDir, "committed-index.json"), idx);
       rmSync(journal);
-      rmSync(path);
-      pruneCommittedTransactions(rootDir);
+      if (proposalFileToDelete) rmSync(proposalFileToDelete, { force: true });
       return { status: "COMMITTED", changedFiles: proposal.writes.map((w) => w.file), message: `COMMITTED [${id}] ${proposal.writes.length} file(s).` };
     } catch (error) {
       const pending = recoverEditTransactions(rootDir, true);
@@ -263,9 +400,126 @@ export function commitEditTransaction(rootDir: string, id: string, hooks?: { bef
   } finally { rmSync(lock, { recursive: true, force: true }); }
 }
 
+export function commitEditTransaction(rootDir: string, id: string, hooks?: { beforeWrite?: (file: string, index: number) => void }): TransactionOutcome {
+  const path = proposalPath(rootDir, id);
+  if (!existsSync(path)) return { status: "REJECTED", changedFiles: [], message: `REJECTED [proposal-not-found] ${id}` };
+  const proposal = JSON.parse(readFileSync(path, "utf8")) as Proposal;
+  if (Date.now() - proposal.createdAt > TTL_MS) {
+    rmSync(path);
+    return { status: "REJECTED", changedFiles: [], message: `REJECTED [proposal-expired] ${id}` };
+  }
+  return commitProposalCore(rootDir, proposal, path, hooks);
+}
+
 export function commitDirectEditTransaction(rootDir: string, writes: ProposedWrite[], restores?: string): TransactionOutcome {
-  const prepared = prepareEditTransaction(rootDir, writes, undefined, restores);
-  return prepared.proposalId ? commitEditTransaction(rootDir, prepared.proposalId) : prepared;
+  if (writes.length === 0) {
+    return { status: "REJECTED", changedFiles: [], message: "REJECTED [unsafe-write-set] files must be unique existing workspace files." };
+  }
+  const proposal: Proposal = {
+    id: `edit:${randomUUID()}`,
+    createdAt: Date.now(),
+    writes,
+    ...(restores ? { restores } : {}),
+  };
+  return commitProposalCore(rootDir, proposal);
+}
+
+/**
+ * Async parallel variant of `commitDirectEditTransaction` for large multi-file batches.
+ * Uses libuv threadpool parallel reads/writes when `writes.length >= 16` while preserving
+ * identical locking, crash-recovery journal, and O(1) `committed-index.json` invariants.
+ */
+export async function commitDirectEditTransactionAsync(
+  rootDir: string,
+  writes: ProposedWrite[],
+  restores?: string
+): Promise<TransactionOutcome> {
+  if (writes.length < 16) return commitDirectEditTransaction(rootDir, writes, restores);
+  const id = `edit:${randomUUID()}`;
+  const proposal: Proposal = {
+    id,
+    createdAt: Date.now(),
+    writes,
+    ...(restores ? { restores } : {}),
+  };
+  const realRoot = realpathSync(rootDir);
+  const seenFiles = new Set<string>();
+  const resolvedTargets = new Map<string, string>();
+  for (const w of writes) {
+    if (seenFiles.has(w.file)) {
+      return { status: "REJECTED", changedFiles: [], message: `REJECTED [unsafe-proposal] ${id}` };
+    }
+    const target = safeTargetWithRoot(realRoot, w.file);
+    if (!target) {
+      return { status: "REJECTED", changedFiles: [], message: `REJECTED [unsafe-proposal] ${id}` };
+    }
+    seenFiles.add(w.file);
+    resolvedTargets.set(w.file, target);
+  }
+  const txDir = transactionDir(rootDir);
+  mkdirSync(txDir, { recursive: true });
+  const lock = join(txDir, "commit.lock");
+  try { mkdirSync(lock); } catch {
+    try {
+      if (Date.now() - statSync(lock).mtimeMs > 60_000) {
+        rmSync(lock, { recursive: true, force: true });
+        mkdirSync(lock);
+      } else return { status: "REJECTED", changedFiles: [], message: "REJECTED [concurrent-commit] another edit is committing." };
+    } catch { return { status: "REJECTED", changedFiles: [], message: "REJECTED [concurrent-commit] another edit is committing." }; }
+  }
+  try {
+    const unresolved = recoverEditTransactions(rootDir, true);
+    if (unresolved.length > 0) {
+      return { status: "RECOVERABLE_FAILURE", recoveryId: unresolved[0]!, changedFiles: [], message: `RECOVERABLE_FAILURE [${unresolved.join(", ")}] manual recovery needed.` };
+    }
+    const absPaths = writes.map((w) => resolvedTargets.get(w.file)!);
+    const diskContents = await readFilesParallel(absPaths, 32);
+    const stale: string[] = [];
+    for (const w of writes) {
+      const target = resolvedTargets.get(w.file)!;
+      const disk = diskContents.get(target);
+      if (disk === undefined || contentSha256(disk) !== contentSha256(w.before)) {
+        stale.push(w.file);
+      }
+    }
+    if (stale.length > 0) {
+      return { status: "STALE_BASELINE", changedFiles: [], message: `STALE_BASELINE [${stale.join(", ")}] proposal did not overwrite changed files.` };
+    }
+    const journal = journalPath(rootDir, id);
+    writeJsonAtomic(journal, proposal);
+    try {
+      await writeFilesParallel(
+        writes.map((w) => ({ absPath: resolvedTargets.get(w.file)!, content: w.after })),
+        32
+      );
+      const idx = loadCommittedIndex(txDir);
+      const committedAt = Math.max(Date.now(), idx.lastCommittedAt + 1);
+      writeJsonAtomic(committedPath(rootDir, id), { ...proposal, committedAt });
+      idx.lastCommittedAt = committedAt;
+      idx.entries.unshift({
+        id,
+        committedAt,
+        ...(proposal.restores ? { restores: proposal.restores } : {}),
+      });
+      while (idx.entries.length > MAX_COMMITTED_RECORDS) {
+        const removed = idx.entries.pop();
+        if (removed) rmSync(committedPath(rootDir, removed.id), { force: true });
+      }
+      writeJsonAtomic(join(txDir, "committed-index.json"), idx);
+      rmSync(journal);
+      return { status: "COMMITTED", changedFiles: writes.map((w) => w.file), message: `COMMITTED [${id}] ${writes.length} file(s).` };
+    } catch (error) {
+      const pending = recoverEditTransactions(rootDir, true);
+      return {
+        status: "RECOVERABLE_FAILURE",
+        recoveryId: id,
+        changedFiles: [],
+        message: `RECOVERABLE_FAILURE [${id}] ${String(error)}${pending.length ? "; recovery journal retained" : "; rolled back"}`,
+      };
+    }
+  } finally {
+    rmSync(lock, { recursive: true, force: true });
+  }
 }
 
 /** Committed snapshots kept for rollback; the oldest beyond this are pruned after each commit. */
@@ -293,12 +547,6 @@ export function undoableTransactions(rootDir: string): CommittedTransaction[] {
   return listCommittedTransactions(rootDir).filter((record) => !record.rolledBack && !record.restores);
 }
 
-function pruneCommittedTransactions(rootDir: string): void {
-  for (const record of listCommittedTransactions(rootDir).slice(MAX_COMMITTED_RECORDS)) {
-    rmSync(committedPath(rootDir, record.id), { force: true });
-  }
-}
-
 /**
  * Undo a committed transaction while every file it wrote still holds the bytes it
  * wrote. The restoring writes go through a normal transaction, so locking and crash
@@ -324,7 +572,10 @@ export function rollbackEditTransaction(rootDir: string, id: string, options: { 
     return { status: "STALE_BASELINE", changedFiles: [], message: `STALE_BASELINE [${stale.join(", ")}] changed after the transaction; re-run with --force to overwrite.` };
   }
   const done = (changedFiles: string[], message: string): TransactionOutcome => {
-    if (changedFiles.length > 0) writeJsonAtomic(committedPath(rootDir, id), { ...record, rolledBack: true, rolledBackAt: Date.now() });
+    if (changedFiles.length > 0) {
+      writeJsonAtomic(committedPath(rootDir, id), { ...record, rolledBack: true, rolledBackAt: Date.now() });
+      markIndexRolledBack(rootDir, id);
+    }
     return { status: "COMMITTED", changedFiles, message };
   };
   if (writes.length === 0) return done([], `ROLLED_BACK [${id}] nothing to restore.`);

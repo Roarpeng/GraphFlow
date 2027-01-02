@@ -50,11 +50,12 @@ export interface GateVerdict {
 // Mirrors the `_meta` governance block in `src/mcp-server.ts`; tests/policy-engine.test.ts
 // keeps the two in sync. Importing mcp-server here would form a runtime cycle
 // (mcp-tools → policy-gate → mcp-server → mcp-tools).
-type ToolName = "gf_edit" | "gf_exec" | "gf_macro";
+type ToolName = "gf_edit" | "gf_exec" | "gf_macro" | "gf_transform";
 const GOVERNANCE = {
   gf_edit: { risk: "R1", capabilities: ["filesystem.read", "filesystem.write"], writeScope: "caller-path" },
   gf_exec: { risk: "R1", capabilities: ["filesystem.read", "process.exec"], writeScope: "graphflow-state" },
   gf_macro: { risk: "R1", capabilities: ["filesystem.read", "filesystem.write", "process.exec"], writeScope: "graphflow-state" },
+  gf_transform: { risk: "R1", capabilities: ["filesystem.read", "filesystem.write", "process.exec"], writeScope: "caller-path" },
 } as const satisfies Record<ToolName, { risk: GraphFlowToolRisk; capabilities: readonly GraphFlowToolCapability[]; writeScope: ToolWriteScope }>;
 
 /** Governance input for `evaluatePolicy`, copied from the mirror above. */

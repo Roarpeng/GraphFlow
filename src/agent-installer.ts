@@ -97,6 +97,8 @@ export interface InstallAllAgentsOptions {
   homeDir?: string;
   appDataDir?: string;
   localAppDataDir?: string;
+  /** Override target OS platform (default `process.platform`) for deterministic cross-platform checks. */
+  platform?: NodeJS.Platform;
   /**
    * DeepSeek Harness profile dir. When omitted, `DSH_HOME` is used for the
    * real (non-isolated) run, falling back to `<home>/.dsh`.
@@ -168,12 +170,14 @@ export const GRAPHFLOW_DSH_END = "# GRAPHFLOW-DSH-END";
 const FALLBACK_SKILL_MD = [
   "---",
   "name: graphflow",
-  "description: Token-First Surgical Code Engine (gf_read, gf_edit, gf_exec, gf_macro) — AST symbol slicing, blast-radius guards, dehydrated test logs, bilingual code search, habit macros. Run `npx @roarpeng/graphflow@latest install` to register the MCP server.",
+  "description: GraphFlow v5.0 Code Change Compiler (gf_packet, gf_transform) — 0-token routing, self-sufficient packets, escape-free DSL, 1-to-N fanout, and atomic rollback.",
   "---",
   "",
-  "# GraphFlow — Token-First Surgical Engine",
+  "# GraphFlow v5.0",
   "",
-  "Prefer the 4 surgical `gf_*` MCP tools over full-file reads and verbose test runs. If the tools are not registered yet, run `npx @roarpeng/graphflow@latest install`.",
+  "- **Existing-repo 2-call path**: Call ONLY `gf_packet({ task, target: \"file#symbol\" })` first (returns code, `testAnchor`, `verifyCmdHint`, `opSchemas`).",
+  "- Then call `gf_transform({ dsl, verifyCmd })` using escape-free DSL (`<<<PATCH file=... [fanout=<glob>]\\n===OLD\\n...\\n===NEW\\n...\\n<<<END`, `<<<FILE file=...`, `<<<REPLACE`, `<<<TEST`) — no JSON escaping needed.",
+  "- **New project (0→1)**: Batch all files via `gf_transform({ dsl: \"<<<FILE ...<<<END\", verifyCmd })` in 1 call.",
 ].join("\n");
 
 export function getSkillMdContent(): string {
@@ -187,53 +191,56 @@ export function getSkillMdContent(): string {
 
 export const CURSOR_RULE_MDC_CONTENT = [
   "---",
-  "description: GraphFlow Token-First Surgical Code Engine rules (gf_read, gf_edit, gf_exec, gf_macro)",
+  "description: GraphFlow v5.0 Code Change Compiler rules (gf_packet, gf_transform)",
   "globs: **/*",
   "alwaysApply: true",
   "---",
   "",
-  "# GraphFlow Surgical Mode (外科手术省 Token 模式)",
+  "# GraphFlow v5.0 (Code Change Compiler)",
   "",
-  "- Pass `rootDir` as this project's absolute path on `gf_*` calls (never `~`, AppData, or unexpanded `${workspaceFolder}`) so global MCP (`user-graphflow`) binds to this repo; when omitted, GraphFlow resolves via active-workspace hooks and target file probing.",
-  "- Prefer `gf_read` (`targets: [\"path/file#symbol\"]` or `q: \"keyword / 中文关键词\"`) over reading entire large files (>250 lines).",
-  "- Prefer `gf_edit` for symbol/line edits, multi-site batch `edits`, and cross-repo `renameTo`; update `[Blast Radius]` callers in the same turn.",
-  "- Prefer `gf_exec({ cmd: \"affected-tests\", run: true })` to run affected tests with dehydrated output, or `gf_exec({ cmd: \"status\" })` (or CLI `graphflow status`) to inspect workspace binding and index status.",
-  "- Prefer `gf_macro({ action: \"mine-git\" })` on new repos to load git co-change coupling hints, and `gf_macro({ action: \"run\", id })` for repeated workflows.",
+  "- Default MCP profile is **v5** (`gf_packet`, `gf_transform`). Pass `rootDir` as this project's absolute path.",
+  "- **Existing-repo 2-call path**: Call ONLY `gf_packet({ task, target: \"file#symbol\" })` first (returns code, `testAnchor`, `verifyCmdHint`, `opSchemas`). Do NOT call `read`/`grep`/`skill` beforehand.",
+  "- Then call `gf_transform({ dsl, verifyCmd })` once using **escape-free DSL** (`<<<PATCH file=... [fanout=<glob>]` / `===OLD` / `===NEW` / `<<<END`, `<<<FILE file=...`, `<<<TEST`). For identical edits across N files, use ONE `<<<PATCH` with `fanout=<glob>`.",
+  "- **Empty/new project (0→1)**: Call `gf_transform({ dsl: \"<<<FILE ...<<<END\", verifyCmd })` directly in Step 1.",
   "",
 ].join("\n");
 
 export const MANAGED_INSTRUCTION_BLOCK = [
   GRAPHFLOW_BLOCK_BEGIN,
-  "# GraphFlow",
+  "# GraphFlow v5",
   "",
-  "探索/修改/调试本项目代码前，优先使用 4 个外科 MCP 工具（`gf_read`、`gf_edit`、`gf_exec`、`gf_macro`）代替整文件读取与全量测试。`rootDir` 传本项目绝对路径（勿用主目录/AppData/未展开 `${workspaceFolder}`；省略时由活跃工作区租约与目标路径自动推导）。",
-  "外科工具：`gf_read` 按符号（`file#sym`）或中英关键词（`q`）精准切片并附带爆炸半径；`gf_edit` AST 守卫原地编辑与跨仓重命名；`gf_exec` 跑命令、`affected-tests`（脱水输出，`run:true` 执行）及 `cmd:\"status\"` 状态诊断；`gf_macro` 用 `action:\"mine-git\"` 取 git 共变提示、`action:\"run\"` 零 Token 执行 `.graphflow/macros` 宏。详情见 graphflow skill。",
+  "默认 v5（`gf_packet`、`gf_transform`）。`rootDir` 传项目绝对路径。",
+  "- **旧仓库 2 步闭环**：先仅调 `gf_packet({ task, target: \"file#symbol\" })`（勿调 `read`/`grep`/`skill`）；再调 `gf_transform({ dsl, verifyCmd })`（优先用**无转义 DSL**：`<<<PATCH file=... [fanout=<glob>]`、`<<<FILE`、`<<<TEST`，原子修改+验证，出错自动回滚）。",
+  "- **同构多文件批改**：只写 1 个 `<<<PATCH` 并带 `fanout=<glob>`，由引擎自动扩展并适配 N 个文件。",
+  "- **新建项目 1 步闭环**：直接用 `gf_transform({ dsl: \"<<<FILE ...<<<END\", verifyCmd })` 批量建文件并跑测。",
   GRAPHFLOW_BLOCK_END,
 ].join("\n");
 
 function resolvePaths(opts: InstallAllAgentsOptions = {}) {
-  const isWin = process.platform === "win32";
+  const plat = opts.platform ?? process.platform;
+  const isWin = plat === "win32";
+  const isMac = plat === "darwin";
   const homeProvided = typeof opts.homeDir === "string" && opts.homeDir.trim().length > 0;
   const home = homeProvided ? opts.homeDir!.trim() : homedir();
   const appData =
     opts.appDataDir ??
     process.env.APPDATA ??
-    (isWin ? join(home, "AppData", "Roaming") : join(home, ".config"));
+    (isWin ? join(home, "AppData", "Roaming") : isMac ? join(home, "Library", "Application Support") : join(home, ".config"));
   const localAppData =
     opts.localAppDataDir ??
     process.env.LOCALAPPDATA ??
-    (isWin ? join(home, "AppData", "Local") : join(home, ".local", "share"));
+    (isWin ? join(home, "AppData", "Local") : isMac ? join(home, "Library", "Application Support") : join(home, ".local", "share"));
   const kimiHome = process.env.KIMI_CODE_HOME?.trim() || join(home, ".kimi");
   // An explicit `homeDir` means the caller wants an isolated sandbox (tests,
   // CI): never fall back to the ambient real DSH_HOME in that case.
   const optDshHome = typeof opts.dshHome === "string" ? opts.dshHome.trim() : "";
   const envDshHome = homeProvided ? "" : process.env.DSH_HOME?.trim() ?? "";
   const dshHome = optDshHome || envDshHome || join(home, ".dsh");
-  return { isWin, home, appData, localAppData, kimiHome, dshHome };
+  return { plat, isWin, isMac, home, appData, localAppData, kimiHome, dshHome };
 }
 
 export function buildAgentProfiles(opts: InstallAllAgentsOptions = {}): AgentProfile[] {
-  const { isWin, home, appData, localAppData, kimiHome, dshHome } = resolvePaths(opts);
+  const { isWin, isMac, home, appData, localAppData, kimiHome, dshHome } = resolvePaths(opts);
 
   return [
     {
@@ -274,10 +281,9 @@ export function buildAgentProfiles(opts: InstallAllAgentsOptions = {}): AgentPro
       ],
       mcpTargets: [
         {
-          configPath:
-            process.platform === "darwin"
-              ? join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json")
-              : join(appData, "Claude", "claude_desktop_config.json"),
+          configPath: isMac
+            ? join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json")
+            : join(appData, "Claude", "claude_desktop_config.json"),
           serversKey: "mcpServers",
         },
       ],
@@ -759,7 +765,7 @@ function candidateGlobalRoots(): string[] {
   return [...new Set(roots)];
 }
 
-function resolveMcpLauncherCommand(): { command: string; args: string[] } {
+export function resolveMcpLauncherCommand(): { command: string; args: string[] } {
   for (const globalRoot of candidateGlobalRoots()) {
     const serverJs = join(globalRoot, "@roarpeng", "graphflow", "dist", "mcp-server.js");
     if (existsSync(serverJs)) {
@@ -767,6 +773,11 @@ function resolveMcpLauncherCommand(): { command: string; args: string[] } {
       // `node` is not necessarily on PATH.
       return { command: process.execPath, args: [serverJs] };
     }
+  }
+  // Prefer non-ephemeral local dist/mcp-server.js (skip _npx cache directories) for offline / GUI reliability
+  const localServerJs = join(__dirname, "mcp-server.js");
+  if (existsSync(localServerJs) && !/[\\/]_npx[\\/]/.test(localServerJs)) {
+    return { command: process.execPath, args: [localServerJs] };
   }
   return {
     command: "npx",
@@ -852,18 +863,44 @@ function readJsonForUpdate(filePath: string): Record<string, unknown> {
   );
 }
 
-function writeJsonSafe(filePath: string, data: Record<string, unknown>): void {
+/**
+ * Atomic UTF-8 write with short Windows EPERM/EBUSY/EACCES rename retries so
+ * concurrent file watchers/editors never observe a truncated config file.
+ */
+export function writeFileAtomicRetry(filePath: string, content: string): void {
   mkdirSync(dirname(filePath), { recursive: true });
-  // Write to a sibling temp file and rename: a crash, a full disk or a killed editor must
-  // not leave the host's config half-written — rename() is atomic on POSIX and NTFS.
-  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   try {
-    writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
-    renameSync(tmpPath, filePath);
+    writeFileSync(tmpPath, content, "utf8");
+    const maxAttempts = 4;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        renameSync(tmpPath, filePath);
+        return;
+      } catch (err: any) {
+        const code = err?.code;
+        if (attempt < maxAttempts && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+          const end = Date.now() + attempt * 25;
+          while (Date.now() < end) {
+            // brief synchronous backoff for NTFS handle release
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
   } catch (err) {
-    rmSync(tmpPath, { force: true });
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // best-effort cleanup
+    }
     throw err;
   }
+}
+
+function writeJsonSafe(filePath: string, data: Record<string, unknown>): void {
+  writeFileAtomicRetry(filePath, `${JSON.stringify(data, null, 2)}\n`);
 }
 
 /**
@@ -918,11 +955,11 @@ function writeMcpTarget(
       // older buggy installer stacked inside it. Function replacement so `$`
       // sequences in paths are never read as replacement patterns.
       const updated = current.replace(codexMcpSectionRegex(serverName), () => newBlock);
-      writeFileSync(target.configPath, `${updated.trimEnd()}\n`, "utf8");
+      writeFileAtomicRetry(target.configPath, `${updated.trimEnd()}\n`);
       return "updated";
     }
     const updated = `${current.trimEnd()}${current.trim() ? "\n\n" : ""}${newBlock}\n`;
-    writeFileSync(target.configPath, `${updated.trimEnd()}\n`, "utf8");
+    writeFileAtomicRetry(target.configPath, `${updated.trimEnd()}\n`);
     return "installed";
   }
 
@@ -1104,7 +1141,7 @@ function writeManagedFile(
     if (existed && readFileSync(filePath, "utf8") === CURSOR_RULE_MDC_CONTENT) {
       return "skipped";
     }
-    writeFileSync(filePath, CURSOR_RULE_MDC_CONTENT, "utf8");
+    writeFileAtomicRetry(filePath, CURSOR_RULE_MDC_CONTENT);
     return existed ? "updated" : "installed";
   }
 
@@ -1113,18 +1150,18 @@ function writeManagedFile(
     if (existed && readFileSync(filePath, "utf8") === content) {
       return "skipped";
     }
-    writeFileSync(filePath, content, "utf8");
+    writeFileAtomicRetry(filePath, content);
     return existed ? "updated" : "installed";
   }
 
   if (!existed) {
-    writeFileSync(filePath, `${MANAGED_INSTRUCTION_BLOCK}\n`, "utf8");
+    writeFileAtomicRetry(filePath, `${MANAGED_INSTRUCTION_BLOCK}\n`);
     return "installed";
   }
 
   const current = readFileSync(filePath, "utf8");
   if (!current.trim()) {
-    writeFileSync(filePath, `${MANAGED_INSTRUCTION_BLOCK}\n`, "utf8");
+    writeFileAtomicRetry(filePath, `${MANAGED_INSTRUCTION_BLOCK}\n`);
     return "updated";
   }
 
@@ -1132,7 +1169,7 @@ function writeManagedFile(
   if (spans.length === 0) {
     const appended = `${current.trimEnd()}\n\n${MANAGED_INSTRUCTION_BLOCK}\n`;
     if (appended === current) return "skipped";
-    writeFileSync(filePath, appended, "utf8");
+    writeFileAtomicRetry(filePath, appended);
     return "updated";
   }
 
@@ -1157,7 +1194,7 @@ function writeManagedFile(
   next += current.slice(cursor);
   if (!next.endsWith("\n")) next += "\n";
   if (next === current) return "skipped";
-  writeFileSync(filePath, next, "utf8");
+  writeFileAtomicRetry(filePath, next);
   return "updated";
 }
 

@@ -8,6 +8,8 @@
  */
 
 import { parse as babelParse } from "@babel/parser";
+import { analyzeSourceFile, sourceLanguageFamily } from "../ast-engine.js";
+import { oxcParseRaw } from "../oxc-engine.js";
 import { encodeWithDict, type ShortCodeDict } from "./dictionary.js";
 
 export interface IrEncodeOptions {
@@ -42,6 +44,8 @@ export type MicroOp =
       paramType: string;
       defaultValue?: string;
       bodyPatch?: { anchor: string; replaceWith: string };
+      fanoutFiles?: string[];
+      fanoutGlob?: string;
     }
   | {
       op: "FORWARD_EXPORT";
@@ -55,6 +59,8 @@ export type MicroOp =
       file: string;
       symbol: string;
       renameTo: string;
+      fanoutFiles?: string[];
+      fanoutGlob?: string;
     }
   | {
       op: "ADD_GUARD_CLAUSE";
@@ -62,6 +68,8 @@ export type MicroOp =
       symbol: string;
       condition: string;
       returnExpr: string;
+      fanoutFiles?: string[];
+      fanoutGlob?: string;
     }
   | {
       op: "REPLACE_BODY";
@@ -81,6 +89,19 @@ export type MicroOp =
       testName: string;
       code: string;
       afterLine?: number;
+    }
+  | {
+      op: "PATCH";
+      file: string;
+      oldCode: string;
+      newCode: string;
+      fanoutFiles?: string[];
+      fanoutGlob?: string;
+    }
+  | {
+      op: "WRITE_FILE";
+      file: string;
+      content: string;
     };
 
 export const MICRO_OP_KINDS = [
@@ -91,10 +112,140 @@ export const MICRO_OP_KINDS = [
   "REPLACE_BODY",
   "INSERT_LINES",
   "ADD_TEST_CASE",
+  "PATCH",
+  "WRITE_FILE",
 ] as const;
 
+const DSL_HEADER_RE = /^<<<(PATCH|FILE|REPLACE|TEST|INSERT)(?:[ \t]+(.*))?$/;
+
+function parseDslAttrs(raw: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const trimmed = raw.trim();
+  const re = /([A-Za-z_][\w-]*)=("([^"]*)"|'([^']*)'|([^\s]+))/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(trimmed)) !== null) {
+    attrs[m[1]!] = m[3] ?? m[4] ?? m[5] ?? "";
+  }
+  // Support positional file path (e.g. `<<<FILE package.json`) when no key=val file attr given
+  if (!attrs.file && !attrs.path && !attrs.target) {
+    const firstToken = trimmed.split(/\s+/)[0];
+    if (firstToken && !firstToken.includes("=") && !firstToken.startsWith("-")) {
+      attrs.file = firstToken.replace(/^['"]|['"]$/g, "");
+    }
+  }
+  return attrs;
+}
+
+/**
+ * Parse GraphFlow's escape-free fenced DSL into MicroOp records.
+ * Supports `<<<PATCH`, `<<<FILE`, `<<<REPLACE`, `<<<TEST`, `<<<INSERT` terminated by `<<<END`.
+ * Embedded markdown fences (```ts), quotes, regexes, and backslashes pass through verbatim.
+ */
+export function parseDslOps(text: string): MicroOp[] {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const ops: MicroOp[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const header = line.trim().match(DSL_HEADER_RE);
+    if (!header) {
+      i += 1;
+      continue;
+    }
+    const kind = header[1]!;
+    const attrs = parseDslAttrs(header[2] ?? "");
+    const bodyLines: string[] = [];
+    i += 1;
+    let closed = false;
+    while (i < lines.length) {
+      if (lines[i]!.trim() === "<<<END") {
+        closed = true;
+        i += 1;
+        break;
+      }
+      bodyLines.push(lines[i]!);
+      i += 1;
+    }
+    if (!closed) {
+      throw new Error(`Unterminated DSL block <<<${kind} (missing <<<END)`);
+    }
+    const file = (attrs.file ?? attrs.path ?? attrs.target)?.trim();
+    if (!file) {
+      throw new Error(`DSL block <<<${kind} requires file=<path>`);
+    }
+
+    if (kind === "PATCH") {
+      const oldIdx = bodyLines.findIndex((l) => l.trim() === "===OLD");
+      const newIdx = bodyLines.findIndex((l, idx) => idx > oldIdx && l.trim() === "===NEW");
+      if (oldIdx < 0 || newIdx < 0) {
+        throw new Error(`DSL <<<PATCH for ${file} requires ===OLD and ===NEW sections`);
+      }
+      const oldCode = bodyLines.slice(oldIdx + 1, newIdx).join("\n");
+      const newCode = bodyLines.slice(newIdx + 1).join("\n");
+      const op: MicroOp & { fanoutFiles?: string[]; fanoutGlob?: string } = {
+        op: "PATCH",
+        file,
+        oldCode,
+        newCode,
+      };
+      const fanRaw = (attrs.fanout ?? attrs.glob)?.trim();
+      if (fanRaw) {
+        if (fanRaw.includes("*") || fanRaw.includes("?")) op.fanoutGlob = fanRaw;
+        else op.fanoutFiles = fanRaw.split(",").map((s) => s.trim()).filter(Boolean);
+      }
+      ops.push(op);
+    } else if (kind === "FILE") {
+      ops.push({
+        op: "WRITE_FILE",
+        file,
+        content: bodyLines.join("\n") + (bodyLines.length > 0 ? "\n" : ""),
+      });
+    } else if (kind === "REPLACE") {
+      const symbol = (attrs.symbol ?? attrs.fn ?? attrs.func)?.trim();
+      if (!symbol) throw new Error(`DSL <<<REPLACE for ${file} requires symbol=<name>`);
+      ops.push({
+        op: "REPLACE_BODY",
+        file,
+        symbol,
+        newCode: bodyLines.join("\n"),
+      });
+    } else if (kind === "TEST") {
+      const code = bodyLines.join("\n");
+      const testName = (attrs.name ?? attrs.testName ?? attrs.title)?.trim() || "";
+      const afterRaw = attrs.afterLine ?? attrs.line;
+      const afterLine = afterRaw ? Number(afterRaw) : undefined;
+      ops.push({
+        op: "ADD_TEST_CASE",
+        file,
+        testName,
+        code,
+        ...(afterLine !== undefined && Number.isFinite(afterLine) ? { afterLine } : {}),
+      });
+    } else if (kind === "INSERT") {
+      const afterLine = Number(attrs.afterLine ?? attrs.line);
+      if (!Number.isFinite(afterLine)) {
+        throw new Error(`DSL <<<INSERT for ${file} requires afterLine=<number>`);
+      }
+      ops.push({
+        op: "INSERT_LINES",
+        file,
+        afterLine,
+        code: bodyLines.join("\n"),
+      });
+    }
+  }
+
+  if (ops.length === 0) {
+    throw new Error("No valid DSL blocks found (expected <<<PATCH, <<<FILE, <<<REPLACE, <<<TEST, or <<<INSERT)");
+  }
+  return ops;
+}
+
 export function parseMicroOps(input: unknown): MicroOp[] {
-  const raw = typeof input === "string" ? JSON.parse(input) : input;
+  const isDsl =
+    typeof input === "string" && /^<<<(?:PATCH|FILE|REPLACE|TEST|INSERT)\b/m.test(input.replace(/\r\n/g, "\n"));
+  const raw = isDsl ? parseDslOps(input as string) : typeof input === "string" ? JSON.parse(input) : input;
   const list = Array.isArray(raw) ? raw : [raw];
   const ops: MicroOp[] = [];
   for (const item of list) {
@@ -168,6 +319,39 @@ export function parseMicroOps(input: unknown): MicroOp[] {
         obj.testName = testName;
         break;
       }
+      case "PATCH": {
+        const oldCode =
+          typeof obj.oldCode === "string"
+            ? obj.oldCode
+            : typeof obj.oldString === "string"
+              ? obj.oldString
+              : undefined;
+        const newCode =
+          typeof obj.newCode === "string"
+            ? obj.newCode
+            : typeof obj.newString === "string"
+              ? obj.newString
+              : undefined;
+        if (typeof oldCode !== "string" || oldCode.length === 0 || typeof newCode !== "string") {
+          throw new Error("PATCH requires non-empty string 'oldCode' (or 'oldString') and string 'newCode' (or 'newString')");
+        }
+        obj.oldCode = oldCode;
+        obj.newCode = newCode;
+        break;
+      }
+      case "WRITE_FILE": {
+        const content =
+          typeof obj.content === "string"
+            ? obj.content
+            : typeof obj.code === "string"
+              ? obj.code
+              : undefined;
+        if (typeof content !== "string") {
+          throw new Error("WRITE_FILE requires string field 'content' (or 'code')");
+        }
+        obj.content = content;
+        break;
+      }
     }
     ops.push(item as MicroOp);
   }
@@ -218,17 +402,52 @@ export function encodeCodeToIR(
   const { focusSymbol, stripImports = true, useDict = true, maxChars = 0 } = opts;
   const rawBytes = Buffer.byteLength(sourceCode, "utf8");
   let working = sourceCode;
+  const family = sourceLanguageFamily(relPath);
 
-  try {
+  const nonJsFamilies = new Set(["python", "go", "rust", "c", "csharp", "java", "kotlin", "swift", "objc"]);
+  if (nonJsFamilies.has(family)) {
+    const analysis = analyzeSourceFile(relPath, sourceCode);
+    const lines = sourceCode.split(/\r?\n/);
+    const skip = new Set<number>();
+    const replaceLine = new Map<number, string>();
+    for (const sym of analysis.symbols) {
+      if (sym.kind !== "function" && sym.kind !== "method") continue;
+      if (focusSymbol && sym.name === focusSymbol) continue;
+      const span = sym.endLine - sym.line;
+      if (span >= 3) {
+        if (family === "python") {
+          replaceLine.set(sym.line, `${lines[sym.line - 1] ?? ""}\n  # ...`);
+        } else {
+          const hdr = lines[sym.line - 1] ?? "";
+          replaceLine.set(sym.line, hdr.includes("{") ? hdr.replace(/\{.*$/, "{ ... }") : `${hdr} { ... }`);
+        }
+        for (let ln = sym.line + 1; ln <= sym.endLine; ln += 1) skip.add(ln);
+      }
+    }
+    const kept: string[] = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      const ln = i + 1;
+      if (stripImports && family === "python" && /^\s*(?:import|from)\s+/.test(lines[i]!)) continue;
+      if (stripImports && (family === "java" || family === "kotlin" || family === "swift") && /^\s*import\s+/.test(lines[i]!)) continue;
+      if (stripImports && family === "csharp" && /^\s*using\s+/.test(lines[i]!)) continue;
+      if (skip.has(ln)) continue;
+      if (replaceLine.has(ln)) kept.push(replaceLine.get(ln)!);
+      else kept.push(lines[i]!);
+    }
+    working = kept.join("\n");
+  } else try {
     const isJsx = /\.[tj]sx$/.test(relPath);
-    const ast = babelParse(sourceCode, {
-      sourceType: "unambiguous",
-      plugins: isJsx ? ["typescript", "jsx", "decorators-legacy"] : ["typescript", "decorators-legacy"],
-      errorRecovery: true,
-    });
+    const oxcAst = oxcParseRaw(relPath, sourceCode);
+    const ast =
+      oxcAst?.program ??
+      babelParse(sourceCode, {
+        sourceType: "unambiguous",
+        plugins: isJsx ? ["typescript", "jsx", "decorators-legacy"] : ["typescript", "decorators-legacy"],
+        errorRecovery: true,
+      }).program;
     const folds: FoldRange[] = [];
 
-    for (const stmt of ast.program.body) {
+    for (const stmt of ast.body) {
       if (stripImports && stmt.type === "ImportDeclaration" && typeof stmt.start === "number" && typeof stmt.end === "number") {
         folds.push({ start: stmt.start, end: stmt.end, replacement: "" });
         continue;

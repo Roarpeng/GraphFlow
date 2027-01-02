@@ -202,6 +202,13 @@ export {
   type GraphFlowGateExtension,
 } from "./gate-extension.js";
 export { createReadReceipt, continueReadReceipt } from "./read-receipt.js";
+export { isOxcAvailable, isOxcEnabled } from "./oxc-engine.js";
+export {
+  analyzeFilesParallel,
+  readFilesParallel,
+  writeFilesParallel,
+  type ParallelFileInput,
+} from "./parallel-engine.js";
 export { changedContentHash, failureFingerprint } from "./test-evidence.js";
 export { escalateReadReferences } from "./lsp-escalation.js";
 

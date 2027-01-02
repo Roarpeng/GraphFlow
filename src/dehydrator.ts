@@ -368,20 +368,40 @@ function stemsForPath(relPath: string): string[] {
  * side-effect `import "..."`, `require(...)`, dynamic `import(...)`, Go import
  * blocks, Rust `use ...`, C/C++ `#include`, Python `from .x`, and C# `using`.
  */
-function extractImportSpecs(content: string): string[] {
+function extractImportSpecs(content: string, relPath?: string): string[] {
   const specs = new Set<string>();
   const addSpec = (spec: string | undefined): void => {
     const trimmed = spec?.trim();
     if (trimmed && trimmed.length > 0) specs.add(trimmed);
   };
+  const ext = relPath ? extname(relPath).toLowerCase() : "";
+  if (!ext || JS_FAMILY_EXTS.has(ext)) {
+    for (const m of content.matchAll(FAST_IMPORT_SPEC_RE)) addSpec(m[1]);
+    for (const m of content.matchAll(QUOTED_IMPORT_SPEC_RE)) addSpec(m[1]);
+    for (const m of content.matchAll(DYNAMIC_IMPORT_SPEC_RE)) addSpec(m[1]);
+    if (!ext) {
+      for (const m of content.matchAll(GO_IMPORT_BLOCK_RE)) {
+        const block = m[1] ?? "";
+        for (const quoted of block.matchAll(QUOTED_LITERAL_RE)) addSpec(quoted[1]);
+      }
+      for (const m of content.matchAll(CSHARP_USING_RE)) addSpec(m[1]);
+    }
+    return Array.from(specs);
+  }
+  if (ext === ".go") {
+    for (const m of content.matchAll(QUOTED_IMPORT_SPEC_RE)) addSpec(m[1]);
+    for (const m of content.matchAll(GO_IMPORT_BLOCK_RE)) {
+      const block = m[1] ?? "";
+      for (const quoted of block.matchAll(QUOTED_LITERAL_RE)) addSpec(quoted[1]);
+    }
+    return Array.from(specs);
+  }
+  if (ext === ".cs") {
+    for (const m of content.matchAll(CSHARP_USING_RE)) addSpec(m[1]);
+    return Array.from(specs);
+  }
   for (const m of content.matchAll(FAST_IMPORT_SPEC_RE)) addSpec(m[1]);
   for (const m of content.matchAll(QUOTED_IMPORT_SPEC_RE)) addSpec(m[1]);
-  for (const m of content.matchAll(DYNAMIC_IMPORT_SPEC_RE)) addSpec(m[1]);
-  for (const m of content.matchAll(GO_IMPORT_BLOCK_RE)) {
-    const block = m[1] ?? "";
-    for (const quoted of block.matchAll(QUOTED_LITERAL_RE)) addSpec(quoted[1]);
-  }
-  for (const m of content.matchAll(CSHARP_USING_RE)) addSpec(m[1]);
   return Array.from(specs);
 }
 
@@ -818,12 +838,24 @@ function resolveTsPathAliasImport(
   rootDir: string,
   fromRelPath: string,
   moduleSpec: string,
-  knownFiles: ReadonlySet<string>
+  knownFiles: ReadonlySet<string>,
+  dirConfigCache?: Map<string, string | null>
 ): string | undefined {
+  if (moduleSpec.startsWith("node:") || moduleSpec.startsWith(".") || moduleSpec.startsWith("/")) {
+    return undefined;
+  }
+  const dirKey = dirname(fromRelPath);
+  let nearest: string | null;
+  if (dirConfigCache && dirConfigCache.has(dirKey)) {
+    nearest = dirConfigCache.get(dirKey)!;
+  } else {
+    nearest = findNearestConfig(rootDir, fromRelPath);
+    dirConfigCache?.set(dirKey, nearest);
+  }
   const configPaths: string[] = [];
-  const nearest = findNearestConfig(rootDir, fromRelPath);
   if (nearest) configPaths.push(nearest);
   for (const referenced of getReferencedConfigPaths(rootDir)) configPaths.push(referenced);
+  if (configPaths.length === 0) return undefined;
 
   const visited = new Set<string>();
   for (const configPath of configPaths) {
@@ -854,7 +886,8 @@ function resolveImportSpecifier(
   rootDir: string,
   fromRelPath: string,
   moduleSpec: string,
-  knownFiles: ReadonlySet<string>
+  knownFiles: ReadonlySet<string>,
+  dirConfigCache?: Map<string, string | null>
 ): string | undefined {
   const resolved = resolveRelativeImportPath(rootDir, fromRelPath, moduleSpec, knownFiles);
   if (resolved) return resolved;
@@ -862,7 +895,7 @@ function resolveImportSpecifier(
   // The shared resolver predates `.mts`/`.cts`/`index.*` fallbacks; fill the gap locally.
   const relativeFallback = resolveRelativeImportCandidate(fromRelPath, moduleSpec, knownFiles);
   if (relativeFallback) return relativeFallback;
-  return resolveTsPathAliasImport(rootDir, fromRelPath, moduleSpec, knownFiles);
+  return resolveTsPathAliasImport(rootDir, fromRelPath, moduleSpec, knownFiles, dirConfigCache);
 }
 
 const ROUTING_IGNORED_DIRS = new Set([
@@ -1004,77 +1037,109 @@ export function resolveAffectedTests(
   const taintedSourceFiles = new Set<string>(normalizedChanged);
   const taintedStems = new Set<string>(normalizedChanged.flatMap((f) => stemsForPath(f)));
 
-  // Follow the import graph to a fixed point instead of exactly two hops: a
-  // test entry can sit three or four modules above the changed file (got:
-  // test → source/index → create → core/index → options). Each hop is a cheap
-  // regex scan over cached specifiers, and the loop stops as soon as nothing
-  // new is tainted.
-  const specCache = new Map<string, string[]>();
-  // The ceiling stays 6. A repository policy may lower it (`tests.maxHops`, PR verification).
-  const requestedHops = Math.trunc(options.maxHops ?? 6);
-  const MAX_ROUTING_HOPS = Number.isFinite(requestedHops) ? Math.min(6, Math.max(1, requestedHops)) : 6;
-  for (let hop = 0; hop < MAX_ROUTING_HOPS; hop++) {
-    let grew = false;
-    for (const relPath of allFiles) {
-      if (affectedTests.has(relPath)) continue;
-      const isTest = isTestFilePath(relPath);
-
-      const raw = index.getRawFile(relPath);
-      if (!raw) continue;
-
-      let specs = specCache.get(relPath);
-      if (!specs) {
-        specs = extractImportSpecs(raw.content);
-        specCache.set(relPath, specs);
+  // Single-pass O(V + E) reverse dependency graph construction + BFS propagation.
+  // Eliminates repeated O(hops * V * E) full-repo scanning while preserving exact
+  // resolution priority: resolved imports are authoritative; unresolved specifiers
+  // match exact trailing `/`, `.`, `::` segments (length >= 3); stem-matched tests
+  // (`foo.py` -> `test_foo.py`, Go same-dir `*_test.go`) link directly.
+  const reverseImportGraph = new Map<string, string[]>();
+  const unresolvedStemGraph = new Map<string, string[]>();
+  const testByStem = new Map<string, string[]>();
+  const fileIsTest = new Map<string, boolean>();
+  const dirConfigCache = new Map<string, string | null>();
+  const addEdge = (map: Map<string, string[]>, key: string, target: string): void => {
+    const list = map.get(key);
+    if (list) list.push(target);
+    else map.set(key, [target]);
+  };
+  const collectSpecSuffixes = (spec: string): string[] => {
+    const out: string[] = [];
+    if (spec.length >= 3) out.push(spec);
+    for (let i = 0; i < spec.length; i += 1) {
+      const ch = spec[i];
+      if (ch === "/" || ch === ".") {
+        const tail = spec.slice(i + 1);
+        if (tail.length >= 3) out.push(tail);
+      } else if (ch === ":" && spec[i + 1] === ":") {
+        const tail = spec.slice(i + 2);
+        if (tail.length >= 3) out.push(tail);
+        i += 1;
       }
-      let importsTainted = false;
-      for (const spec of specs) {
-        const resolved = resolveImportSpecifier(rootDir, relPath, spec, fileSet);
-        if (resolved) {
-          // A resolved import is authoritative: do not also apply the loose
-          // stem heuristic, or an alias/import of `model` would link every
-          // changed `*model*` file through the raw specifier text.
-          if (taintedSourceFiles.has(resolved)) {
-            importsTainted = true;
-            break;
-          }
-          continue;
-        }
-        for (const stem of taintedStems) {
-          if (
-            stem.length >= 3 &&
-            (spec.endsWith(`/${stem}`) ||
-              spec.endsWith(`.${stem}`) ||
-              spec.endsWith(`::${stem}`) ||
-              spec === stem)
-          ) {
-            importsTainted = true;
-            break;
-          }
-        }
-        if (importsTainted) break;
-      }
+    }
+    return out;
+  };
 
-      // Same-directory Go `*_test.go` or stem-matched test files (`foo.py` -> `test_foo.py`)
-      if (!importsTainted && isTest) {
-        const testStems = stemsForPath(relPath);
-        if (testStems.some((s) => taintedStems.has(s))) {
-          importsTainted = true;
-        }
+  for (const relPath of allFiles) {
+    const isTest = isTestFilePath(relPath);
+    fileIsTest.set(relPath, isTest);
+    if (isTest) {
+      for (const s of stemsForPath(relPath)) {
+        addEdge(testByStem, s, relPath);
       }
-
-      if (importsTainted) {
-        if (isTest) {
-          affectedTests.add(relPath);
-          grew = true;
-        } else if (!taintedSourceFiles.has(relPath)) {
-          taintedSourceFiles.add(relPath);
-          for (const s of stemsForPath(relPath)) taintedStems.add(s);
-          grew = true;
+    }
+    const raw = index.getRawFile(relPath);
+    if (!raw) continue;
+    const specs = extractImportSpecs(raw.content, relPath);
+    for (const spec of specs) {
+      const resolved = resolveImportSpecifier(rootDir, relPath, spec, fileSet, dirConfigCache);
+      if (resolved) {
+        addEdge(reverseImportGraph, resolved, relPath);
+      } else {
+        for (const suffix of collectSpecSuffixes(spec)) {
+          addEdge(unresolvedStemGraph, suffix, relPath);
         }
       }
     }
-    if (!grew) break;
+  }
+
+  // BFS up to MAX_ROUTING_HOPS (ceiling 6; repo policy may lower via options.maxHops).
+  const requestedHops = Math.trunc(options.maxHops ?? 6);
+  const MAX_ROUTING_HOPS = Number.isFinite(requestedHops) ? Math.min(6, Math.max(1, requestedHops)) : 6;
+  const processedStems = new Set<string>();
+  let frontierSources: string[] = [...normalizedChanged];
+
+  for (let hop = 0; hop < MAX_ROUTING_HOPS && frontierSources.length > 0; hop += 1) {
+    const nextFrontier: string[] = [];
+    const enqueueDependent = (dep: string): void => {
+      if (fileIsTest.get(dep)) {
+        affectedTests.add(dep);
+      } else if (!taintedSourceFiles.has(dep)) {
+        taintedSourceFiles.add(dep);
+        nextFrontier.push(dep);
+        for (const s of stemsForPath(dep)) taintedStems.add(s);
+      }
+    };
+
+    // 1. Direct resolved reverse-import edges
+    for (const srcFile of frontierSources) {
+      const deps = reverseImportGraph.get(srcFile);
+      if (deps) {
+        for (const dep of deps) enqueueDependent(dep);
+      }
+    }
+
+    // 2. Unresolved specifier suffix matches & stem-matched test files for newly tainted stems
+    const newStems: string[] = [];
+    for (const s of taintedStems) {
+      if (!processedStems.has(s)) {
+        processedStems.add(s);
+        newStems.push(s);
+      }
+    }
+    for (const stem of newStems) {
+      if (stem.length >= 3) {
+        const stemDeps = unresolvedStemGraph.get(stem);
+        if (stemDeps) {
+          for (const dep of stemDeps) enqueueDependent(dep);
+        }
+      }
+      const matchedTests = testByStem.get(stem);
+      if (matchedTests) {
+        for (const t of matchedTests) affectedTests.add(t);
+      }
+    }
+
+    frontierSources = nextFrontier;
   }
 
   // Go tests live in the same package and import nothing, so the import graph never

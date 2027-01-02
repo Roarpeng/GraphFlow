@@ -680,10 +680,10 @@ check("MISS responses include the best Jaccard score and task-run exposes exitCo
   }
 });
 
-check("MCP surface stays at 4 tools and the wire schema stays under 460 tokens", () => {
+check("MCP surface defaults to 2 v5 tools (4 legacy tools kept) and stays under 460 tokens", () => {
   assert.equal(V3_TOOL_DEFINITIONS.length, 4);
   const wire = getToolDefinitions();
-  assert.equal(wire.length, 4);
+  assert.deepEqual(wire.map((t) => t.name), ["gf_packet", "gf_transform"]);
   const wireChars = Buffer.byteLength(JSON.stringify(wire), "utf8");
   const wireTokens = Math.ceil(wireChars / 4);
   console.log(`  [wire] ${wireChars} chars / ${wireTokens} tokens`);

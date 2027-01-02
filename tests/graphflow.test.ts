@@ -1081,16 +1081,16 @@ async function runAllTests(): Promise<void> {
       assert.ok(applyCodemod.content[0]!.text.includes("PASS [codemod"));
       assert.ok(readFileSync(join(root, "src", "svc3.ts"), "utf8").includes("timeoutMs = 10000;"));
 
-      // 3. Tool Governance verification for all 4 gf_* tools
-      const v3Defs = getV3ToolDefinitions();
-      assert.equal(v3Defs.length, 4);
-      for (const d of v3Defs) {
+      // 3. Tool Governance verification for active v5 gf_* tools
+      const activeDefs = getV3ToolDefinitions();
+      assert.deepEqual(activeDefs.map((d) => d.name), ["gf_packet", "gf_transform"]);
+      for (const d of activeDefs) {
         assert.ok(d.annotations, `${d.name} must have MCP ToolAnnotations`);
         assert.ok(d._meta, `${d.name} must have ToolGovernanceMeta`);
       }
     });
 
-    check("MCP Surface: 4 surgical tool definitions use <460 tokens total (>92% reduction vs v2.3.0)", () => {
+    check("MCP Surface: default v5 tools (2) and legacy definitions (4) stay <460 tokens total", () => {
       const v3Bytes = Buffer.byteLength(JSON.stringify(V3_TOOL_DEFINITIONS), "utf8");
       const v3Tokens = Math.ceil(v3Bytes / 4);
       assert.equal(V3_TOOL_DEFINITIONS.length, 4);
@@ -1100,7 +1100,7 @@ async function runAllTests(): Promise<void> {
       // getV3ToolDefinitions() for API consumers, not on the MCP wire.
       const wire = getToolDefinitions();
       const wireTokens = Math.ceil(Buffer.byteLength(JSON.stringify(wire), "utf8") / 4);
-      assert.equal(wire.length, 4);
+      assert.deepEqual(wire.map((t) => t.name), ["gf_packet", "gf_transform"]);
       assert.ok(wireTokens < 460, `Expected <460 wire tokens for tools/list, got ${wireTokens}`);
     });
 

@@ -18,6 +18,7 @@ import {
 import { computeBlastRadius, formatBlastRadiusText } from "./blast-radius.js";
 import { getWorkspaceNameIndex } from "./name-index.js";
 import { peekSemanticIndex } from "./semantic-index.js";
+import { isOxcEnabled } from "./oxc-engine.js";
 import {
   SUPPORTED_DOC_EXTS,
   buildDocCodeLinks,
@@ -630,7 +631,7 @@ function astDiskCacheEnabled(): boolean {
 
 /** Backend signature: cached ASTs must never be reused across analysis engines. */
 function astBackendSignature(): string {
-  return `v1|tree-sitter=${process.env.GRAPHFLOW_TREE_SITTER === "1" ? "1" : "0"}`;
+  return `v1|tree-sitter=${process.env.GRAPHFLOW_TREE_SITTER === "1" ? "1" : "0"}|oxc=${isOxcEnabled() ? "1" : "0"}`;
 }
 
 function astShardName(relPath: string): string {
@@ -733,7 +734,9 @@ class WorkspaceAstIndex {
 
   getRawFile(relPath: string): { content: string; size: number; mtimeMs: number } | undefined {
     this.checkBranchSwitch();
-    const normalized = normalizeWorkspaceRelPath(this.rootDir, relPath);
+    const normalized = this.scannedFileSet.has(relPath)
+      ? relPath
+      : normalizeWorkspaceRelPath(this.rootDir, relPath);
     if (!normalized) return undefined;
     const now = Date.now();
     const cached = this.rawCache.get(normalized);
@@ -805,7 +808,9 @@ class WorkspaceAstIndex {
 
   getFileAnalysis(relPath: string): { content: string; ast: FileAstAnalysis; size: number } | undefined {
     this.checkBranchSwitch();
-    const normalized = normalizeWorkspaceRelPath(this.rootDir, relPath);
+    const normalized = this.scannedFileSet.has(relPath)
+      ? relPath
+      : normalizeWorkspaceRelPath(this.rootDir, relPath);
     if (!normalized) return undefined;
     const raw = this.getRawFile(normalized);
     if (!raw) return undefined;

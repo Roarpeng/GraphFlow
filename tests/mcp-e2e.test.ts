@@ -330,12 +330,12 @@ async function main(): Promise<void> {
       assertEqual(init.id, 1, "initialize response id echo");
     });
 
-    check("tools/list exposes exactly the 4 gf_* tools", () => {
+    check("tools/list exposes exactly the 2 default v5 gf_* tools", () => {
       assert(toolsList.error === undefined, `tools/list error: ${JSON.stringify(toolsList.error)}`);
-      assertEqual(tools.length, 4, "tool count");
+      assertEqual(tools.length, 2, "tool count");
       assertEqual(
         JSON.stringify(tools.map((tool) => tool.name).sort()),
-        JSON.stringify(["gf_edit", "gf_exec", "gf_macro", "gf_read"]),
+        JSON.stringify(["gf_packet", "gf_transform"]),
         "tool names"
       );
     });
@@ -387,7 +387,7 @@ async function main(): Promise<void> {
     check("server keeps serving requests after the unknown-tool call", () => {
       assert(!client!.hasExited(), "MCP server must stay alive after an unknown tool call");
       assert(toolsListAfter.error === undefined, "tools/list after unknown tool must succeed");
-      assertEqual(toolsAfter.length, 4, "tools/list after unknown tool still returns 4 tools");
+      assertEqual(toolsAfter.length, 2, "tools/list after unknown tool still returns 2 v5 tools");
       assertEqual(toolsListAfter.id, 6, "post-unknown response id echo");
     });
 

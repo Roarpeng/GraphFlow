@@ -32,6 +32,7 @@ import {
   executeSurgicalRead,
   getWorkspaceAstIndex,
 } from "../src/index.js";
+import { isOxcEnabled } from "../src/oxc-engine.js";
 import { getSemanticIndex } from "../src/semantic-index.js";
 
 // ── Harness ────────────────────────────────────────────────────────────────
@@ -332,7 +333,7 @@ interface LanguageCase {
 const TS_CASE: LanguageCase = {
   id: "ts",
   dir: "ts",
-  engine: "babel",
+  engine: isOxcEnabled() ? "oxc" : "babel",
   baseClassFile: "ts/base.ts",
   baseClassKind: "class",
   baseFields: ["limit"],

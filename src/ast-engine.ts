@@ -29,6 +29,7 @@
 import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
+import { analyzeWithOxc, isOxcEnabled } from "./oxc-engine.js";
 import { analyzeWithTreeSitter, isTreeSitterAvailable } from "./tree-sitter-engine.js";
 
 const requireFn = createRequire(__filename);
@@ -45,12 +46,17 @@ export type SymbolKind =
 
 export type AstBackend =
   | "typescript"
+  | "oxc"
   | "babel"
   | "python-ast"
   | "go-ast"
   | "rust-ast"
   | "cpp-ast"
   | "csharp-ast"
+  | "java-ast"
+  | "kotlin-ast"
+  | "swift-ast"
+  | "objc-ast"
   | "structural";
 
 export interface AstSymbol {
@@ -95,7 +101,7 @@ export interface AstCallSite {
 }
 
 /** Which analysis engine produced a `FileAstAnalysis`. */
-export type AstEngine = "babel" | "tree-sitter" | "structural";
+export type AstEngine = "oxc" | "babel" | "tree-sitter" | "structural";
 
 export interface FileAstAnalysis {
   relPath: string;
@@ -120,6 +126,10 @@ export const SUPPORTED_SOURCE_EXTS = new Set([
   ".rs",
   ".c", ".h", ".cc", ".cpp", ".hpp", ".cxx", ".hxx",
   ".cs",
+  ".java",
+  ".kt", ".kts",
+  ".swift",
+  ".m", ".mm",
 ]);
 
 /**
@@ -127,7 +137,18 @@ export const SUPPORTED_SOURCE_EXTS = new Set([
  * Files from different families must never be matched against each other, even when
  * identifier names coincide (e.g. a Rust `cancel` vs a C++ `cancel` declaration).
  */
-export type SourceLanguageFamily = "js" | "python" | "go" | "rust" | "c" | "csharp" | "other";
+export type SourceLanguageFamily =
+  | "js"
+  | "python"
+  | "go"
+  | "rust"
+  | "c"
+  | "csharp"
+  | "java"
+  | "kotlin"
+  | "swift"
+  | "objc"
+  | "other";
 
 export function sourceLanguageFamily(relPath: string): SourceLanguageFamily {
   const ext = extname(relPath).toLowerCase();
@@ -137,6 +158,10 @@ export function sourceLanguageFamily(relPath: string): SourceLanguageFamily {
   if (ext === ".rs") return "rust";
   if ([".c", ".h", ".cc", ".cpp", ".hpp", ".cxx", ".hxx"].includes(ext)) return "c";
   if (ext === ".cs") return "csharp";
+  if (ext === ".java") return "java";
+  if (ext === ".kt" || ext === ".kts") return "kotlin";
+  if (ext === ".swift") return "swift";
+  if (ext === ".m" || ext === ".mm") return "objc";
   return "other";
 }
 
@@ -2784,6 +2809,333 @@ export function parseCSharp(relPath: string, content: string): FileAstAnalysis {
   };
 }
 
+// ── Java / Android Analyzer ──────────────────────────────────────────────
+
+export function parseJava(relPath: string, content: string): FileAstAnalysis {
+  const lines = content.split(/\r?\n/);
+  const symbols: AstSymbol[] = [];
+  const imports: AstImport[] = [];
+  const syntaxErrors = checkBraceBalanceSyntax(lines, "//");
+  const declarationLines = collectCFamilyDeclarationLines(lines);
+  const activeClassStack: Array<{ name: string; endLine: number }> = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i] ?? "";
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("@")) continue;
+
+    while (activeClassStack.length > 0 && i + 1 > activeClassStack[activeClassStack.length - 1]!.endLine) {
+      activeClassStack.pop();
+    }
+
+    const impMatch = trimmed.match(/^import\s+(?:static\s+)?([a-zA-Z0-9_.*]+)\s*;/);
+    if (impMatch) {
+      const mod = impMatch[1]!;
+      const last = mod.split(".").pop()!;
+      imports.push({ module: mod, importedNames: [last === "*" ? "*" : last], line: i + 1, endLine: i + 1, raw: trimmed });
+      continue;
+    }
+
+    const typeMatch = raw.match(
+      /^(\s*)(?:(?:public|private|protected|abstract|final|static|sealed|non-sealed)\s+)*(class|interface|record|enum)\s+([A-Z][A-Za-z0-9_]*)/
+    );
+    if (typeMatch) {
+      const kw = typeMatch[2]!;
+      const name = typeMatch[3]!;
+      const { endLine, bodyStartLine } = findBraceSpan(lines, i);
+      const rawBlock = lines.slice(i, endLine).join("\n");
+      const kind: SymbolKind = kw === "enum" ? "enum" : kw === "interface" ? "interface" : "class";
+      const parentMatch = raw.match(/\b(?:extends|implements)\s+([A-Z][A-Za-z0-9_]*)/);
+      symbols.push({
+        name,
+        kind,
+        exported: /\bpublic\b/.test(raw),
+        line: i + 1,
+        endLine,
+        ...(bodyStartLine ? { bodyStartLine } : {}),
+        signature: cleanSignatureHeader(lines, i + 1, bodyStartLine ?? endLine),
+        referencedTypes: extractPascalCaseTypes(rawBlock, name),
+        ...(parentMatch?.[1] ? { parentClass: parentMatch[1] } : {}),
+      });
+      if (kw === "class" || kw === "record" || kw === "interface") {
+        activeClassStack.push({ name, endLine });
+      }
+      continue;
+    }
+
+    const methodMatch = raw.match(
+      /^(\s*)(?:(?:public|private|protected|static|final|synchronized|abstract|default|native)\s+)*(?:<[^>]+>\s*)?([A-Za-z_][A-Za-z0-9_<>,.?[\]]*)\s+([a-zA-Z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/
+    );
+    if (methodMatch) {
+      const retType = methodMatch[2]!;
+      const name = methodMatch[3]!;
+      const paramStr = methodMatch[4] ?? "";
+      const enclosingClass = activeClassStack[activeClassStack.length - 1]?.name;
+      if (
+        enclosingClass &&
+        name !== enclosingClass &&
+        !CPP_CONTROL_KEYWORDS.has(name) &&
+        !CPP_CONTROL_KEYWORDS.has(retType) &&
+        retType !== "return" &&
+        retType !== "new"
+      ) {
+        const { endLine, bodyStartLine } = findBraceSpan(lines, i);
+        const rawBlock = lines.slice(i, endLine).join("\n");
+        symbols.push({
+          name,
+          kind: "method",
+          exported: /\bpublic\b/.test(raw),
+          line: i + 1,
+          endLine,
+          ...(bodyStartLine ? { bodyStartLine } : {}),
+          signature: cleanSignatureHeader(lines, i + 1, bodyStartLine ?? endLine),
+          paramsCount: countTopLevelArgs(paramStr),
+          returnType: retType,
+          referencedTypes: extractPascalCaseTypes(rawBlock, name),
+          parentClass: enclosingClass,
+        });
+      }
+    }
+  }
+
+  const calls = extractCallSitesFromLines(lines, symbols, "//", declarationLines);
+  return { relPath, totalLines: lines.length, backend: "java-ast", symbols, imports, calls, syntaxErrors };
+}
+
+// ── Kotlin / Android Analyzer ────────────────────────────────────────────
+
+export function parseKotlin(relPath: string, content: string): FileAstAnalysis {
+  const lines = content.split(/\r?\n/);
+  const symbols: AstSymbol[] = [];
+  const imports: AstImport[] = [];
+  const syntaxErrors = checkBraceBalanceSyntax(lines, "//");
+  const activeClassStack: Array<{ name: string; endLine: number }> = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i] ?? "";
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("@")) continue;
+
+    while (activeClassStack.length > 0 && i + 1 > activeClassStack[activeClassStack.length - 1]!.endLine) {
+      activeClassStack.pop();
+    }
+
+    const impMatch = trimmed.match(/^import\s+([a-zA-Z0-9_.*]+)(?:\s+as\s+([a-zA-Z_]\w*))?/);
+    if (impMatch) {
+      const mod = impMatch[1]!;
+      const last = impMatch[2] ?? mod.split(".").pop()!;
+      imports.push({ module: mod, importedNames: [last === "*" ? "*" : last], line: i + 1, endLine: i + 1, raw: trimmed });
+      continue;
+    }
+
+    const typeMatch = raw.match(
+      /^(\s*)(?:(?:public|private|internal|protected|open|abstract|final|sealed|data|value|inline|enum|annotation|companion)\s+)*(class|interface|object)\s+([A-Z][A-Za-z0-9_]*)/
+    );
+    if (typeMatch) {
+      const kw = typeMatch[2]!;
+      const name = typeMatch[3]!;
+      const { endLine, bodyStartLine } = raw.includes("{") ? findBraceSpan(lines, i) : { endLine: i + 1, bodyStartLine: undefined };
+      const rawBlock = lines.slice(i, endLine).join("\n");
+      const isEnum = /\benum\s+class\b/.test(raw);
+      const kind: SymbolKind = isEnum ? "enum" : kw === "interface" ? "interface" : "class";
+      const parentMatch = raw.match(/:\s*([A-Z][A-Za-z0-9_]*)/);
+      symbols.push({
+        name,
+        kind,
+        exported: !/\b(?:private|protected)\b/.test(raw),
+        line: i + 1,
+        endLine,
+        ...(bodyStartLine ? { bodyStartLine } : {}),
+        signature: cleanSignatureHeader(lines, i + 1, bodyStartLine ?? endLine),
+        referencedTypes: extractPascalCaseTypes(rawBlock, name),
+        ...(parentMatch?.[1] ? { parentClass: parentMatch[1] } : {}),
+      });
+      if (raw.includes("{")) activeClassStack.push({ name, endLine });
+      continue;
+    }
+
+    const funMatch = raw.match(
+      /^(\s*)(?:(?:public|private|internal|protected|open|override|abstract|suspend|inline|operator|infix|tailrec|external)\s+)*fun\s+(?:<[^>]+>\s*)?(?:[A-Za-z0-9_.<>?]+\.)?([a-zA-Z_][A-Za-z0-9_]*)\s*\(([^)]*)\)(?:\s*:\s*([^={]+))?/
+    );
+    if (funMatch) {
+      const name = funMatch[2]!;
+      const paramStr = funMatch[3] ?? "";
+      const retType = funMatch[4]?.trim();
+      const enclosingClass = activeClassStack[activeClassStack.length - 1]?.name;
+      const { endLine, bodyStartLine } = raw.includes("{") ? findBraceSpan(lines, i) : { endLine: i + 1, bodyStartLine: undefined };
+      const rawBlock = lines.slice(i, endLine).join("\n");
+      symbols.push({
+        name,
+        kind: enclosingClass ? "method" : "function",
+        exported: !/\b(?:private|protected)\b/.test(raw),
+        line: i + 1,
+        endLine,
+        ...(bodyStartLine ? { bodyStartLine } : {}),
+        signature: cleanSignatureHeader(lines, i + 1, bodyStartLine ?? endLine),
+        paramsCount: countTopLevelArgs(paramStr),
+        ...(retType ? { returnType: retType } : {}),
+        referencedTypes: extractPascalCaseTypes(rawBlock, name),
+        ...(enclosingClass ? { parentClass: enclosingClass } : {}),
+      });
+    }
+  }
+
+  const calls = extractCallSitesFromLines(lines, symbols, "//");
+  return { relPath, totalLines: lines.length, backend: "kotlin-ast", symbols, imports, calls, syntaxErrors };
+}
+
+// ── Swift / Apple Analyzer ───────────────────────────────────────────────
+
+export function parseSwift(relPath: string, content: string): FileAstAnalysis {
+  const lines = content.split(/\r?\n/);
+  const symbols: AstSymbol[] = [];
+  const imports: AstImport[] = [];
+  const syntaxErrors = checkBraceBalanceSyntax(lines, "//");
+  const activeClassStack: Array<{ name: string; endLine: number }> = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i] ?? "";
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("@")) continue;
+
+    while (activeClassStack.length > 0 && i + 1 > activeClassStack[activeClassStack.length - 1]!.endLine) {
+      activeClassStack.pop();
+    }
+
+    const impMatch = trimmed.match(/^import\s+(?:class|struct|enum|protocol|func|var|let\s+)?([A-Za-z_][A-Za-z0-9_.]*)/);
+    if (impMatch) {
+      const mod = impMatch[1]!;
+      imports.push({ module: mod, importedNames: [mod.split(".").pop()!, "*"], line: i + 1, endLine: i + 1, raw: trimmed });
+      continue;
+    }
+
+    const typeMatch = raw.match(
+      /^(\s*)(?:(?:public|private|fileprivate|internal|open|final)\s+)*(class|struct|enum|protocol|actor|extension)\s+([A-Z][A-Za-z0-9_]*)/
+    );
+    if (typeMatch) {
+      const kw = typeMatch[2]!;
+      const name = typeMatch[3]!;
+      const { endLine, bodyStartLine } = findBraceSpan(lines, i);
+      const rawBlock = lines.slice(i, endLine).join("\n");
+      const kind: SymbolKind =
+        kw === "enum" ? "enum" : kw === "struct" ? "struct" : kw === "protocol" ? "interface" : "class";
+      const parentMatch = raw.match(/:\s*([A-Z][A-Za-z0-9_]*)/);
+      symbols.push({
+        name,
+        kind,
+        exported: !/\b(?:private|fileprivate)\b/.test(raw),
+        line: i + 1,
+        endLine,
+        ...(bodyStartLine ? { bodyStartLine } : {}),
+        signature: cleanSignatureHeader(lines, i + 1, bodyStartLine ?? endLine),
+        referencedTypes: extractPascalCaseTypes(rawBlock, name),
+        ...(parentMatch?.[1] ? { parentClass: parentMatch[1] } : {}),
+      });
+      activeClassStack.push({ name, endLine });
+      continue;
+    }
+
+    const funcMatch = raw.match(
+      /^(\s*)(?:(?:public|private|fileprivate|internal|open|static|class|override|mutating|nonisolated)\s+)*func\s+([a-zA-Z_][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\(([^)]*)\)(?:\s*(?:async|throws|rethrows))*\s*(?:->\s*([^{]+))?/
+    );
+    if (funcMatch) {
+      const name = funcMatch[2]!;
+      const paramStr = funcMatch[3] ?? "";
+      const retType = funcMatch[4]?.trim();
+      const enclosingClass = activeClassStack[activeClassStack.length - 1]?.name;
+      const { endLine, bodyStartLine } = raw.includes("{") ? findBraceSpan(lines, i) : { endLine: i + 1, bodyStartLine: undefined };
+      const rawBlock = lines.slice(i, endLine).join("\n");
+      symbols.push({
+        name,
+        kind: enclosingClass ? "method" : "function",
+        exported: !/\b(?:private|fileprivate)\b/.test(raw),
+        line: i + 1,
+        endLine,
+        ...(bodyStartLine ? { bodyStartLine } : {}),
+        signature: cleanSignatureHeader(lines, i + 1, bodyStartLine ?? endLine),
+        paramsCount: countTopLevelArgs(paramStr),
+        ...(retType ? { returnType: retType } : {}),
+        referencedTypes: extractPascalCaseTypes(rawBlock, name),
+        ...(enclosingClass ? { parentClass: enclosingClass } : {}),
+      });
+    }
+  }
+
+  const calls = extractCallSitesFromLines(lines, symbols, "//");
+  return { relPath, totalLines: lines.length, backend: "swift-ast", symbols, imports, calls, syntaxErrors };
+}
+
+// ── Objective-C / Objective-C++ (.m / .mm) Analyzer ──────────────────────
+
+export function parseObjC(relPath: string, content: string): FileAstAnalysis {
+  const lines = content.split(/\r?\n/);
+  const symbols: AstSymbol[] = [];
+  const imports: AstImport[] = [];
+  const syntaxErrors = checkBraceBalanceSyntax(lines, "//");
+  let activeClass: string | undefined;
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i] ?? "";
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("//")) continue;
+
+    const impMatch = trimmed.match(/^#(?:import|include)\s+["<]([^">]+)[">]/);
+    if (impMatch) {
+      const mod = impMatch[1]!;
+      imports.push({ module: mod, importedNames: [mod.split("/").pop()?.replace(/\.[^.]+$/, "") ?? mod, "*"], line: i + 1, endLine: i + 1, raw: trimmed });
+      continue;
+    }
+
+    const clsMatch = trimmed.match(/^@(?:interface|implementation|protocol)\s+([A-Z][A-Za-z0-9_]*)(?:\s*:\s*([A-Z][A-Za-z0-9_]*))?/);
+    if (clsMatch) {
+      const name = clsMatch[1]!;
+      let endLine = lines.length;
+      for (let j = i + 1; j < lines.length; j++) {
+        if (lines[j]!.trim().startsWith("@end")) { endLine = j + 1; break; }
+      }
+      const isProto = trimmed.startsWith("@protocol");
+      symbols.push({
+        name,
+        kind: isProto ? "interface" : "class",
+        exported: true,
+        line: i + 1,
+        endLine,
+        signature: trimmed,
+        referencedTypes: clsMatch[2] ? [clsMatch[2]] : [],
+        ...(clsMatch[2] ? { parentClass: clsMatch[2] } : {}),
+      });
+      activeClass = name;
+      continue;
+    }
+    if (trimmed.startsWith("@end")) {
+      activeClass = undefined;
+      continue;
+    }
+
+    const methMatch = trimmed.match(/^([-+])\s*\(([^)]+)\)\s*([a-zA-Z_][a-zA-Z0-9_]*)/);
+    if (methMatch) {
+      const retType = methMatch[2]!.trim();
+      const name = methMatch[3]!;
+      const { endLine, bodyStartLine } = raw.includes("{") ? findBraceSpan(lines, i) : { endLine: i + 1, bodyStartLine: undefined };
+      symbols.push({
+        name,
+        kind: "method",
+        exported: true,
+        line: i + 1,
+        endLine,
+        ...(bodyStartLine ? { bodyStartLine } : {}),
+        signature: cleanSignatureHeader(lines, i + 1, bodyStartLine ?? endLine),
+        returnType: retType,
+        referencedTypes: extractPascalCaseTypes(raw, name),
+        ...(activeClass ? { parentClass: activeClass } : {}),
+      });
+    }
+  }
+
+  const calls = extractCallSitesFromLines(lines, symbols, "//");
+  return { relPath, totalLines: lines.length, backend: "objc-ast", symbols, imports, calls, syntaxErrors };
+}
+
 // ── Fallback Structural Scanner ───────────────────────────────────────────
 
 export function parseWithStructuralScanner(relPath: string, content: string): FileAstAnalysis {
@@ -2881,6 +3233,16 @@ export function analyzeSourceFile(relPath: string, content: string): FileAstAnal
   const ext = extname(relPath).toLowerCase();
   const tsJsExts = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"];
   if (tsJsExts.includes(ext)) {
+    if (isOxcEnabled()) {
+      const oxcResult = analyzeWithOxc(relPath, content, {
+        cleanSignatureHeader,
+        extractPascalCaseTypes,
+        extractStructFields,
+      });
+      if (oxcResult) {
+        return oxcResult;
+      }
+    }
     const babelParser = loadBabelParser();
     if (babelParser) {
       return { ...parseWithBabel(relPath, content, babelParser), engine: "babel" };
@@ -2911,6 +3273,18 @@ export function analyzeSourceFile(relPath: string, content: string): FileAstAnal
   }
   if (ext === ".cs") {
     return { ...enrichSymbolFields(relPath, content, parseCSharp(relPath, content)), engine: "structural" };
+  }
+  if (ext === ".java") {
+    return { ...enrichSymbolFields(relPath, content, parseJava(relPath, content)), engine: "structural" };
+  }
+  if (ext === ".kt" || ext === ".kts") {
+    return { ...enrichSymbolFields(relPath, content, parseKotlin(relPath, content)), engine: "structural" };
+  }
+  if (ext === ".swift") {
+    return { ...enrichSymbolFields(relPath, content, parseSwift(relPath, content)), engine: "structural" };
+  }
+  if (ext === ".m" || ext === ".mm") {
+    return { ...enrichSymbolFields(relPath, content, parseObjC(relPath, content)), engine: "structural" };
   }
   return { ...parseWithStructuralScanner(relPath, content), engine: "structural" };
 }

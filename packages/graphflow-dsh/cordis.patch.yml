@@ -1,7 +1,8 @@
 # GraphFlow DSH bundle — DeepSeek Harness Cordis patch.
 #
-# Registers GraphFlow's four token-first MCP tools (gf_read, gf_edit, gf_exec,
-# gf_macro) through the already-shipped @deepseek-ai/dsh-mcp-client plugin.
+# Registers GraphFlow's default v5 MCP tools (gf_packet, gf_transform; set
+# GRAPHFLOW_MCP_PROFILE=v3 for legacy 4-tool mode) through the already-shipped
+# @deepseek-ai/dsh-mcp-client plugin.
 # Configuration-only: no Host or Client JavaScript is provided by this bundle.
 #
 # cwd: GRAPHFLOW_WORKSPACE_ROOT wins when the user sets it; otherwise the

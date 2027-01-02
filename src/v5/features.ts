@@ -72,6 +72,48 @@ function parseTarget(optionalTarget?: string): { file?: string | undefined; symb
   return { symbol: trimmed };
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function pickBestSymbolFromTask(
+  symbols: Array<{ name: string; kind: string }>,
+  taskText: string,
+  explicitSymbol?: string
+): { name: string; kind: string } | undefined {
+  if (explicitSymbol) {
+    return symbols.find((s) => s.name === explicitSymbol);
+  }
+  let best: { sym: { name: string; kind: string }; score: number } | undefined;
+  for (const sym of symbols) {
+    if (!sym.name) continue;
+    const escaped = escapeRegExp(sym.name);
+    const exactBoundary = new RegExp(`(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])`);
+    const ciBoundary = new RegExp(`(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])`, "i");
+    let score = 0;
+    if (exactBoundary.test(taskText)) {
+      score = 100 + sym.name.length * 2;
+    } else if (ciBoundary.test(taskText)) {
+      score = 60 + sym.name.length;
+    } else {
+      continue;
+    }
+    const isCallableOrValue =
+      sym.kind === "function" ||
+      sym.kind === "method" ||
+      sym.kind === "class" ||
+      sym.kind === "variable";
+    const explicitTypeMention = new RegExp(`\\b(?:interface|type|enum)\\s+${escaped}\\b`, "i").test(taskText);
+    if (isCallableOrValue && !explicitTypeMention) {
+      score += 20;
+    }
+    if (!best || score > best.score) {
+      best = { sym, score };
+    }
+  }
+  return best?.sym;
+}
+
 function symbolKindToCode(kind?: string): number {
   switch (kind) {
     case "type":
@@ -97,7 +139,6 @@ export function extractFeatures(
 ): FeatureExtractionResult {
   const t0 = performance.now();
   const text = taskText.trim();
-  const lower = text.toLowerCase();
 
   // Explicit file paths mentioned in task text or target
   const pathMatches = text.match(/[A-Za-z0-9_.\-/]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|cs|c|cpp|h|hpp)/g) ?? [];
@@ -121,8 +162,8 @@ export function extractFeatures(
       ? 1
       : 0;
 
-  const isGreenfieldCreate =
-    /(?:从零新建|新建库|新建项目|创建新项目|scaffold|greenfield|from scratch|new library|new package|new cli tool|bootstrap a new|create a new repo|taskdag)/i.test(text)
+  let isGreenfieldCreate =
+    /(?:从零新建|新建库|新建项目|创建新项目|scaffold|greenfield|from scratch|new library|new package|new cli tool|bootstrap a new|create a new repo|empty\s+(?:dir|directory|folder|repo)|create\s+a\s+(?:small|new|minimal|simple|zero-dependency)\b|taskdag)/i.test(text)
       ? 1
       : 0;
 
@@ -167,44 +208,78 @@ export function extractFeatures(
   try {
     const index = getWorkspaceAstIndex(repoRoot);
     const files = index.getFiles();
-
-    // Quick lexical BM25-like scoring across indexed file paths and symbol names
-    const tq = tokenizeQuery(text);
-    const qTokens = [...tq.exactIdentifiers, ...tq.subTokens, ...tq.cjkTokens].slice(0, 12);
-    if (qTokens.length > 0 && files.length > 0) {
-      const scored: Array<{ file: string; score: number }> = [];
-      for (const rel of files) {
-        const ast = index.getFileAnalysis(rel)?.ast;
-        if (!ast) continue;
-        const hayPath = rel.toLowerCase();
-        const haySyms = ast.symbols.map((s) => s.name.toLowerCase()).join(" ");
-        let s = 0;
-        for (const tok of qTokens) {
-          if (hayPath.includes(tok)) s += 2.2;
-          if (haySyms.includes(tok)) s += 1.5;
-        }
-        if (s > 0) scored.push({ file: rel, score: s });
-      }
-      scored.sort((a, b) => b.score - a.score);
-      if (scored.length > 0) {
-        bm25Top1Score = scored[0]!.score;
-        bm25TopFile = scored[0]!.file;
-      }
-      if (scored.length > 1) bm25Top2Score = scored[1]!.score;
+    if (files.length === 0 && isReadOnlyShortCmd === 0) {
+      isGreenfieldCreate = 1;
     }
 
+    // Fast explicit-target resolution before any repo-wide scan.
     if (!resolvedFile && explicitPaths.length > 0) {
       resolvedFile = files.find((f) => f === explicitPaths[0] || f.endsWith(explicitPaths[0]!)) ?? explicitPaths[0];
     }
-    if (!resolvedFile && bm25TopFile && !isGreenfieldCreate) {
-      resolvedFile = bm25TopFile;
+
+    // Lexical BM25-like scoring WITHOUT parsing every file in the repository!
+    // When an explicit target file is already given, skip the repo-wide AST scan entirely.
+    if (resolvedFile) {
+      bm25TopFile = resolvedFile;
+      bm25Top1Score = 1;
+      bm25Top2Score = 0;
+    } else {
+      const tq = tokenizeQuery(text);
+      const qTokens = [...tq.exactIdentifiers, ...tq.subTokens, ...tq.cjkTokens].slice(0, 12);
+      if (qTokens.length > 0 && files.length > 0) {
+        const scored: Array<{ file: string; score: number }> = [];
+        const candidates: Array<{ file: string; pathScore: number }> = [];
+        for (const rel of files) {
+          const hayPath = rel.toLowerCase();
+          let pathScore = 0;
+          for (const tok of qTokens) {
+            if (hayPath.includes(tok)) pathScore += 2.2;
+          }
+          if (pathScore > 0) candidates.push({ file: rel, pathScore });
+        }
+        // Only run AST symbol scoring on path-matched candidates (or lexical raw-content matches if none)
+        const pool =
+          candidates.length > 0
+            ? candidates.sort((a, b) => b.pathScore - a.pathScore).slice(0, 40)
+            : files
+                .filter((rel) => {
+                  const raw = index.getRawFile(rel)?.content.toLowerCase();
+                  return raw !== undefined && qTokens.some((tok) => raw.includes(tok));
+                })
+                .slice(0, 40)
+                .map((file) => ({ file, pathScore: 0 }));
+
+        for (const { file: rel, pathScore } of pool) {
+          const ast = index.getFileAnalysis(rel)?.ast;
+          let s = pathScore;
+          if (ast) {
+            const haySyms = ast.symbols.map((sym) => sym.name.toLowerCase()).join(" ");
+            for (const tok of qTokens) {
+              if (haySyms.includes(tok)) s += 1.5;
+            }
+          }
+          if (s > 0) scored.push({ file: rel, score: s });
+        }
+        scored.sort((a, b) => b.score - a.score);
+        if (scored.length > 0) {
+          bm25Top1Score = scored[0]!.score;
+          bm25TopFile = scored[0]!.file;
+        }
+        if (scored.length > 1) bm25Top2Score = scored[1]!.score;
+      }
+      if (!resolvedFile && bm25TopFile && !isGreenfieldCreate) {
+        resolvedFile = bm25TopFile;
+      }
     }
 
     if (resolvedFile) {
-      const ast = index.getFileAnalysis(resolvedFile)?.ast;
-      const abs = join(repoRoot, resolvedFile);
-      if (existsSync(abs)) {
-        const content = readFileSync(abs, "utf8");
+      const analysisEntry = index.getFileAnalysis(resolvedFile);
+      const ast = analysisEntry?.ast;
+      const content = analysisEntry?.content ?? (() => {
+        const abs = join(repoRoot, resolvedFile);
+        return existsSync(abs) ? readFileSync(abs, "utf8") : undefined;
+      })();
+      if (content !== undefined) {
         const lines = content.split(/\r?\n/);
         rawLines = lines.length;
         const typeLines = lines.filter((l) => /^\s*(?:export\s+)?(?:type|interface|enum)\b/.test(l)).length;
@@ -214,9 +289,7 @@ export function extractFeatures(
       }
       if (ast) {
         outDegree = ast.imports.length;
-        const sym = resolvedSymbol
-          ? ast.symbols.find((s) => s.name === resolvedSymbol)
-          : ast.symbols.find((s) => lower.includes(s.name.toLowerCase()));
+        const sym = pickBestSymbolFromTask(ast.symbols, text, resolvedSymbol);
         if (sym) {
           resolvedSymbol = sym.name;
           symKindCode = symbolKindToCode(sym.kind);

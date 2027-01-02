@@ -1807,3 +1807,60 @@ export function analyzeWithTreeSitter(
     engine: "tree-sitter",
   };
 }
+
+/**
+ * Lightweight syntax-only check via cached tree-sitter parser.
+ * Checks `rootNode.hasError` without extracting symbols, imports, calls, or fields.
+ * Returns `undefined` when unavailable/unsupported, `null` when clean, or first error.
+ */
+export function checkTreeSitterSyntaxOnly(
+  relPath: string,
+  content: string
+): { line: number; message: string } | null | undefined {
+  if (process.env.GRAPHFLOW_TREE_SITTER === "0") return undefined;
+  const family = treeSitterFamilyForPath(relPath);
+  if (!family) return undefined;
+  const candidates: TreeSitterFamily[] =
+    family === "c" || family === "cpp"
+      ? family === "c"
+        ? ["c", "cpp"]
+        : ["cpp", "c"]
+      : [family];
+  let firstErrorRoot: TsNode | undefined;
+  let parsedAny = false;
+  for (const candidate of candidates) {
+    const parser = getParser(candidate);
+    if (!parser) continue;
+    let tree: TsTree;
+    try {
+      tree = parser.parse(content);
+    } catch {
+      continue;
+    }
+    const root = tree.rootNode;
+    if (!root) continue;
+    parsedAny = true;
+    if (!root.hasError) return null;
+    if (!firstErrorRoot) firstErrorRoot = root;
+  }
+  if (!parsedAny) return undefined;
+  if (!firstErrorRoot) return null;
+  // Walk iteratively to locate the first ERROR or MISSING node
+  const stack: TsNode[] = [firstErrorRoot];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.type === "ERROR" || node.isMissing) {
+      return {
+        line: (node.startPosition?.row ?? 0) + 1,
+        message: node.isMissing ? `Missing ${node.type}` : `Syntax error near '${content.slice(node.startIndex, Math.min(node.endIndex, node.startIndex + 40)).replace(/\s+/g, " ")}'`,
+      };
+    }
+    if (node.hasError && Array.isArray(node.children)) {
+      for (let i = node.children.length - 1; i >= 0; i -= 1) {
+        const child = node.children[i];
+        if (child?.hasError) stack.push(child);
+      }
+    }
+  }
+  return { line: 1, message: "Syntax error" };
+}

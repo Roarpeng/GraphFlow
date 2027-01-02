@@ -296,9 +296,9 @@ async function gateCli(cmd: string, rest: string[], rootDir: string): Promise<{ 
 
 // ── 6. The governance mirror matches `_meta` ──────────────────────────────────────
 for (const tool of getV3ToolDefinitions()) {
-  if (tool.name === "gf_read") continue;
+  if (tool.name === "gf_read" || tool.name === "gf_packet") continue;
   const meta = tool._meta!;
-  const mirror = governanceOf(tool.name as "gf_edit" | "gf_exec" | "gf_macro");
+  const mirror = governanceOf(tool.name as "gf_edit" | "gf_exec" | "gf_macro" | "gf_transform");
   assert.deepEqual(
     { risk: mirror.risk, capabilities: mirror.capabilities, writeScope: mirror.writeScope },
     { risk: meta["graphflow/risk"], capabilities: meta["graphflow/capabilities"], writeScope: meta["graphflow/writeScope"] },

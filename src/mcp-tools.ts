@@ -188,7 +188,7 @@ function plainTextResponse(text: string): V3ToolCallResponse {
   };
 }
 
-let cachedToolSchemaHash: string | undefined;
+const cachedToolSchemaHashes = new Map<string, string>();
 
 /**
  * SHA-256 of the exact `tools/list` wire definitions (same bytes `getToolDefinitions()`
@@ -199,7 +199,7 @@ let cachedToolSchemaHash: string | undefined;
 export const V5_TOOL_DEFINITIONS: readonly V3ToolDefinition[] = [
   {
     name: "gf_packet",
-    description: "Compile task to budgeted IR packet (PRIMITIVE_AST includes target body + testAnchor). Skip reading SKILL.md or sed; pass ops + verifyCmd straight to gf_transform.",
+    description: "FIRST & ONLY read call for existing repos. Returns complete target code, testAnchor & opSchemas. NEVER call read/grep/skill before or after gf_packet.",
     inputSchema: {
       type: "object",
       properties: {
@@ -215,14 +215,16 @@ export const V5_TOOL_DEFINITIONS: readonly V3ToolDefinition[] = [
   },
   {
     name: "gf_transform",
-    description: "Atomically apply ops (ADD_OPT_PARAM+bodyPatch, ADD_TEST_CASE w/ testName or test(...) in code) + contract-guard + verifyCmd; rollback on target error, 1-line PASS.",
+    description: "Atomically apply escape-free dsl (<<<PATCH w/ optional fanout=<glob>, <<<FILE, <<<REPLACE, <<<TEST) or JSON ops + verifyCmd in 1 call; auto-rollback on target error, 1-line PASS.",
     inputSchema: {
       type: "object",
       properties: {
+        dsl: { type: "string" },
         op: { type: "object" },
         ops: { type: "array", items: { type: "object" } },
         candidates: { type: "array" },
         verifyCmd: { type: "string" },
+        timeoutMs: { type: "number" },
         rootDir: { type: "string" },
       },
     },
@@ -230,16 +232,23 @@ export const V5_TOOL_DEFINITIONS: readonly V3ToolDefinition[] = [
 ];
 
 export function getActiveToolDefinitions(): readonly V3ToolDefinition[] {
-  return process.env.GRAPHFLOW_MCP_PROFILE === "v5" ? V5_TOOL_DEFINITIONS : V3_TOOL_DEFINITIONS;
+  const profile = process.env.GRAPHFLOW_MCP_PROFILE?.trim().toLowerCase();
+  return profile === "v3" || profile === "v4" || profile === "legacy"
+    ? V3_TOOL_DEFINITIONS
+    : V5_TOOL_DEFINITIONS;
 }
 
+/** SHA-256 of the active `tools/list` wire schema (ADR-002). Cached per profile. */
 export function toolSchemaHash(): string {
-  if (cachedToolSchemaHash === undefined) {
-    cachedToolSchemaHash = `sha256:${contentSha256(JSON.stringify(
-      V3_TOOL_DEFINITIONS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))
-    ))}`;
-  }
-  return cachedToolSchemaHash;
+  const active = getActiveToolDefinitions();
+  const key = active === V5_TOOL_DEFINITIONS ? "v5" : "legacy";
+  const cached = cachedToolSchemaHashes.get(key);
+  if (cached !== undefined) return cached;
+  const hash = `sha256:${contentSha256(JSON.stringify(
+    active.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))
+  ))}`;
+  cachedToolSchemaHashes.set(key, hash);
+  return hash;
 }
 
 function executeV3ToolCallCore(
@@ -1082,12 +1091,15 @@ export function executeV3ToolCall(
   return result;
 }
 
+let lastV5WorkspaceRoot: string | undefined;
+
 export async function executeToolCallWithEscalation(
   name: string, args: Record<string, unknown> = {}, defaultRootDir: string = process.cwd(),
   resolveOpts?: SmartWorkspaceResolveOptions
 ): Promise<V3ToolCallResponse> {
   if (name === "gf_packet") {
     const rootDir = resolveSmartWorkspaceRoot(args, defaultRootDir, resolveOpts).rootDir;
+    lastV5WorkspaceRoot = rootDir;
     const task = typeof args.task === "string" ? args.task : "";
     const target = typeof args.target === "string" ? args.target : undefined;
     const maxTokens = typeof args.maxTokens === "number" ? args.maxTokens : 2000;
@@ -1101,11 +1113,21 @@ export async function executeToolCallWithEscalation(
     };
   }
   if (name === "gf_transform") {
-    const rootDir = resolveSmartWorkspaceRoot(args, defaultRootDir, resolveOpts).rootDir;
-    const payload = args.ops ?? args.op;
+    const hasExplicitRoot = typeof args.rootDir === "string" && args.rootDir.trim().length > 0;
+    const effectiveDefault =
+      !hasExplicitRoot && lastV5WorkspaceRoot && existsSync(lastV5WorkspaceRoot)
+        ? lastV5WorkspaceRoot
+        : defaultRootDir;
+    const rootDir = resolveSmartWorkspaceRoot(args, effectiveDefault, resolveOpts).rootDir;
+    lastV5WorkspaceRoot = rootDir;
+    const payload = typeof args.dsl === "string" && args.dsl.trim() ? args.dsl : (args.ops ?? args.op);
     const verifyCmd = typeof args.verifyCmd === "string" ? args.verifyCmd : undefined;
     const candidates = Array.isArray(args.candidates) ? args.candidates as any : undefined;
-    const tr = await runTransform(rootDir, payload, verifyCmd, { candidates });
+    const timeoutMs = typeof args.timeoutMs === "number" ? args.timeoutMs : undefined;
+    const tr = await runTransform(rootDir, payload, verifyCmd, {
+      candidates,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    });
     const text = tr.ok ? tr.summaryLine : `${tr.summaryLine}\n${tr.errorSlice ?? ""}`.trim();
     return {
       content: [{ type: "text", text }],
